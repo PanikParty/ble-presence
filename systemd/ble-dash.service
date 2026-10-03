@@ -1,0 +1,36 @@
+[Unit]
+Description=BLE Presence Dashboard (read-only web UI over ble.db)
+Documentation=file:/opt/ble-dash/README.md
+After=network-online.target ble-presence.service
+Wants=network-online.target
+# ble.db lives in /root — we only read it, but we need it present to be useful.
+# Do not Require=ble-presence: the dashboard should still serve history when
+# the daemon is stopped or wedged (that's exactly when you want to look at it).
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ble-dash
+Environment=BLE_DASH_PORT=8092
+Environment=BLE_DB=/root/.ble-presence/ble.db
+Environment=BLE_HEALTH=/root/.ble-presence/health.json
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/opt/ble-dash/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 8092 --app-dir /opt/ble-dash
+Restart=on-failure
+RestartSec=5
+
+# Hardening — this is a read-only viewer for a private LAN.
+# BLE MAC addresses are persistent hardware identifiers, so the DB is treated
+# as moderately sensitive: readable, never writable, by this service.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=/root/.ble-presence
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

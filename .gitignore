@@ -1,0 +1,24 @@
+# Data — NEVER commit. BLE MAC addresses are persistent hardware identifiers
+# that can be correlated with physical presence.
+*.db
+*.db-shm
+*.db-wal
+health.json
+*.log
+*.log.old-corrupt
+
+# Backups
+*.bak
+*.bak.*
+*.pyc
+__pycache__/
+
+# Python
+.venv/
+venv/
+*.egg-info/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

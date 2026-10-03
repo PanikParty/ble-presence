@@ -1,0 +1,54 @@
+[Unit]
+Description=BLE Presence Logger — continuous Bluetooth device presence tracking
+Documentation=file:///root/ble-presence-daemon.py
+After=bluetooth.service
+Requires=bluetooth.service
+# If BlueZ restarts, so should we — the D-Bus discovery session dies with it.
+PartOf=bluetooth.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# notify so the in-process watchdog can prove the GLib loop is still spinning.
+Type=notify
+ExecStart=/usr/bin/python3 /root/ble-presence-daemon.py start
+# The daemon handles SIGTERM itself (StopDiscovery + health write). Give it a
+# moment, then let systemd finish the job.
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# Restart ALWAYS, not just on failure. The old unit used on-failure, so the
+# common failure mode — process alive, event loop dead, no data captured —
+# was invisible to systemd and never triggered a restart.
+Restart=always
+RestartSec=10
+# Don't hammer if BlueZ is genuinely broken; back off but keep trying.
+
+User=root
+WorkingDirectory=/root
+
+# Log to the journal. The daemon itself writes ONLY to stdout now, so this is
+# the single destination — previously the daemon also appended to this same
+# file directly, duplicating every line.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ble-presence
+
+# Hardening. RestrictAddressFamilies must include AF_BLUETOOTH (BlueZ) and
+# AF_UNIX (D-Bus) or the daemon cannot talk to the adapter.
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_BLUETOOTH AF_INET AF_INET6 AF_NETLINK
+
+# The daemon writes health.json every 60s and calls sd_notify(WATCHDOG=1) as
+# part of that. If the GLib loop dies, notifications stop and systemd restarts
+# the unit — so a silently-dead event loop can no longer survive indefinitely.
+WatchdogSec=300
+
+[Install]
+WantedBy=multi-user.target
