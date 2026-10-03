@@ -21,6 +21,8 @@ from pathlib import Path
 from fastapi import FastAPI, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 
+import radar
+
 DB_PATH = Path(os.environ.get("BLE_DB", "/root/.ble-presence/ble.db"))
 HEALTH_PATH = Path(os.environ.get("BLE_HEALTH", "/root/.ble-presence/health.json"))
 PORT = int(os.environ.get("BLE_DASH_PORT", "8092"))
@@ -54,6 +56,9 @@ def clean_name(addr, name):
     if name.replace("-", ":").upper() == (addr or "").upper():
         return None
     return name
+
+
+radar.register(app, lambda: db(), lambda a, n: clean_name(a, n))
 
 
 @app.get("/api/health")
@@ -312,6 +317,7 @@ PAGE = r"""<!DOCTYPE html>
       <button data-h="0">All</button>
     </div>
     <button class="btn" id="reload">↻ Refresh</button>
+    <a class="btn" href="/radar" style="text-decoration:none">◎ Radar</a>
     <span class="vnote" id="upd"></span>
   </div>
 </header>

@@ -4,7 +4,7 @@ Read-only web UI over the Bluetooth presence log collected by `ble-presence-daem
 
 - **URL:** http://192.168.2.144:8092/
 - **Unit:** `ble-dash.service` (enabled, `Restart=on-failure`)
-- **Code:** `/opt/ble-dash/app.py`
+- **Code:** `/opt/ble-dash/app.py` + `/opt/ble-dash/radar.py` (deploy both)
 - **Data:** `/root/.ble-presence/ble.db` + `health.json` (both owned by the daemon)
 
 ## Why it exists
@@ -52,10 +52,37 @@ most want to look at it.
 | `GET /api/devices?hours=24` | per-device rollup (sightings, RSSI, last seen) |
 | `GET /api/events?hours=24` | arrival/disappearance events |
 | `GET /api/timeline?hours=24&buckets=48` | sightings per bucket |
+| `GET /radar` | live radar scope |
+| `GET /api/radar?window=120` | devices heard in the last `window` s (10..900): smoothed RSSI, est. distance, trend, modality + reason, RSSI trail |
 
 `hours` accepts 1..2160 (90d). `hours=0` is not valid on the API — the "All"
 button sends no param and the API default of 24h applies to the summary cards,
 while the coverage line always reports the true all-time span.
+
+## Radar view (`/radar`)
+
+A live scope polled every 2 s. Each blip is one address heard in the window
+(default 120 s, matching the daemon's `LOST_THRESHOLD`).
+
+- **Radius = smoothed RSSI** (median over the last 8 s), −35 dBm at the centre
+  to −100 dBm at the rim. Metre labels use a log-distance estimate
+  (−59 dBm @ 1 m, n = 2.5) and are approximate.
+- **Bearing is not measured.** One adapter has no angle of arrival; each device
+  gets a fixed angle hashed from its address. Movement is radial only, and the
+  page says so.
+- **Modality = shape + colour** (phone ●, computer ■, wearable ◆, audio ▲,
+  tracker ★, home ⬢, unidentified ○). Shape is the primary channel; no 6-hue
+  palette survives colour-blind comparison of every pair. It is inferred from
+  name → service UUIDs → manufacturer company ID (and the Apple Continuity
+  type byte, which is parsed from the front of the `dbus.Dictionary` repr),
+  and every device shows the reason for its classification.
+- **Trend** is a least-squares RSSI slope over 30 s; ≥ 0.2 dB/s is shown as a
+  chevron toward (closer) or away from (farther) the centre. A dotted tail
+  shows recent positions.
+- When `health.json` says STALLED/WEDGED, or the API stops answering, the scope
+  is overlaid with a warning — an empty radar must not look like an empty room.
+- Queries go through `presence_log` and the `(address, seen_at)` index, so
+  2 s polling never full-scans `sightings`.
 
 ## Operational notes
 
