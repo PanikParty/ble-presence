@@ -1,40 +1,116 @@
-# BLE Presence Logger — Operations Runbook
+# BLE Presence — Operations Runbook
 
-**Service:** `ble-presence.service` · **Host:** g9 (192.168.2.144)
-**Script:** `/root/ble-presence-daemon.py` · **Data:** `/root/.ble-presence/ble.db`
+**Architecture:** distributed. Sensors POST to a collector; the collector owns
+the DB; a dashboard reads it. See `docs/ARCHITECTURE.md`.
+
+| Component | Host | Unit | Port |
+|-----------|------|------|------|
+| Collector (owns `ble.db`) | g9 (.144) | `ble-collector.service` | 8093 |
+| Sensor — **primary** | orin1 (.180) | `ble-sensor.service` | — |
+| Sensor — secondary | g9 (.144) | `ble-sensor.service` | — |
+| Dashboard + radar | g9 (.144) | `ble-dash.service` | 8092 |
+
+Data: `/root/.ble-presence/ble.db` (g9) · sensor state on orin1:
+`/var/lib/ble-presence/`
 
 ---
 
 ## The one command that matters
 
 ```bash
-/usr/bin/python3 /root/ble-presence-daemon.py health
+python3 /root/ble-presence/verify_distributed.py
 ```
 
-**Always use this instead of `systemctl is-active`.** Exit codes: `0` healthy, `2`
-stalled or wedged, `1` no health file.
+Exits `0` when the whole chain is healthy, non-zero otherwise, and prints which
+stage failed. **Always use this instead of `systemctl is-active`.**
 
-The whole point of this command is that a listening service, a running process,
-and a `Discovering=1` flag can all be **true while the scanner captures nothing**.
-Only the health file reports the last time a sighting actually landed.
+The point of the check is that a listening service, a running process, and a
+`Discovering=1` flag can all be **true while the scanner captures nothing**.
+Only the capture timestamps prove the pipeline works.
+
+For a quick single-host view:
+
+```bash
+curl -s localhost:8093/sensors | python3 -m json.tool   # which nodes are alive
+curl -s localhost:8092/api/health                       # aggregated verdict
+```
 
 ---
 
 ## Health states
 
+Per-sensor state comes from the collector registry.
+
 | Verdict | Meaning | Action |
 |---|---|---|
-| `HEALTHY` | Sighting captured recently | none |
-| `STALLED` | No capture for >10 min; daemon is trying to re-arm | wait one watchdog cycle, re-check |
+| `HEALTHY` | Ingested within the stale window | none |
+| `QUIET` | Sensor reporting, but no BLE device seen recently | usually normal — check placement |
+| `STALLED` | Not discovering; re-arm failing | check that host's sensor journal |
 | `WEDGED` | 5+ consecutive re-arms failed; controller unresponsive | **reboot is required** |
-| `DEAD` | Health file not updated for >3 min; daemon is down | `systemctl restart ble-presence` |
+| `DEGRADED` | Some sensors stale, others fine | investigate the named sensor only |
+
+The dashboard's aggregated verdict is `HEALTHY` / `DEGRADED` / `STALLED`, and
+names the stale sensor(s). With more than one sensor, one dead node no longer
+blinds the system — that is the main operational gain of this architecture.
 
 ---
 
-## Known failure mode: Intel AX201 stuck scan state
+## Adding a sensor
+
+1. Copy `sensor/ble-presence-sensor.py` to `/opt/ble-presence/sensor/` on the host.
+2. Install `systemd/ble-sensor.service`.
+3. **Change `BLE_SENSOR_ID` to something unique.** The unit ships with `g9`.
+   Deploying it unchanged misattributes that host's data.
+4. `systemctl enable --now ble-sensor.service`
+5. Confirm the boot log shows `[<your-id>]`, then check it appears in
+   `curl -s 192.168.2.144:8093/sensors`.
+
+No collector or dashboard change is needed — the node registers itself on first
+contact.
+
+---
+
+## Known failure modes
+
+### Collector says nothing is registered
+The collector is the single point of failure: if `:8093` is down, sensors
+buffer locally (bounded, drop-oldest) and flush when it returns. Check
+`systemctl status ble-collector` and `journalctl -u ble-collector`.
+
+### Dashboard 500s on every endpoint
+Almost always SQLite WAL permissions, not a missing DB. Symptoms:
+`sqlite3.OperationalError: unable to open database file`.
+
+WAL mode requires readers to create/lock `-wal` and `-shm` siblings. Causes:
+1. `ReadOnlyPaths=` on the data dir in the unit file — **do not use it**;
+   rely on SQLite's `mode=ro` URI instead.
+2. Data-dir permissions too tight after a re-`mkdir`. Fix:
+   `chmod 775 /root/.ble-presence`
+
+### A sensor wedges (Intel AX201 stuck scan state)
+**Symptom.** No sightings for hours, while `Discovering` is `1` and every
+`StartDiscovery()` returns `org.bluez.Error.InProgress`, `Powered=False`
+returns `Busy`, and `dmesg` shows `Opcode 0x0402 failed: -16`.
+
+This is a kernel-level adapter wedge; no software fix works. **Reboot the host.**
+The collector and other sensors keep running — only that node drops out, and
+the dashboard reports `DEGRADED` rather than failing entirely.
+
+### Radar shows no devices
+The radar reads `presence_log`, which the **collector** maintains on ingest.
+If `sightings` is filling but `presence_log` is stale, the collector is running
+an older build. Verify with:
+
+```bash
+sqlite3 'file:/root/.ble-presence/ble.db?mode=ro' \
+  'select count(*), max(last_seen) from presence_log;'
+```
+
+---
+
+## Appendix: Intel AX201 stuck scan state — full details
 
 **Symptom.** No sightings recorded for hours or days, while:
-- `systemctl is-active ble-presence` → `active`
 - `Discovering` → `1` (or flipping)
 - Every `StartDiscovery()` → `org.bluez.Error.InProgress: Operation already in progress`
 - `Powered=False` → `org.bluez.Error.Failed: Busy`
