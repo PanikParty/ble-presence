@@ -26,15 +26,27 @@ RestartSec=5
 # BLE MAC addresses are persistent hardware identifiers, so the DB is treated
 # as moderately sensitive: this service must never write the database itself.
 #
-# IMPORTANT: do NOT use ReadOnlyPaths on /root/.ble-presence. ble.db runs in
-# WAL mode, and SQLite needs to create/lock the sibling -wal and -shm files
-# even for a mode=ro connection. A read-only bind mount makes those fail with
-# "unable to open database file" — a confusing error that looks like a
-# missing file. We constrain writes with ProtectSystem/ProtectHome instead and
-# rely on sqlite's own mode=ro URI for the actual read-only guarantee, which
-# is enforced by SQLite rather than the mount.
+# THE WAL TRAP — read this before editing.
+# ble.db runs in WAL mode. When the collector checkpoints, SQLite deletes the
+# -wal and -shm files. The next reader must then CREATE them, even for a
+# mode=ro connection, and creating a file requires write permission on the
+# DIRECTORY. So a read-only view of the data dir fails *intermittently*:
+# it works while -wal exists and breaks right after each checkpoint. The error
+# is `sqlite3.OperationalError: unable to open database file`, which reads like
+# a missing file but is a permissions problem. This produced periodic HTTP 500s
+# on /api/radar until it was understood.
+#
+# Both of these break it and must NOT be used:
+#   ReadOnlyPaths=/root/.ble-presence
+#   ProtectHome=read-only        (also makes /root read-only)
+#
+# The fix: keep ProtectHome=read-only for everything else in /root, then carve
+# out the data dir with ReadWritePaths so SQLite can create its WAL siblings.
+# Read-only enforcement comes from the mode=ro URI (SQLite-enforced), not the
+# mount; the app opens the DB read-only in code.
 ProtectSystem=strict
 ProtectHome=read-only
+ReadWritePaths=/root/.ble-presence
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true

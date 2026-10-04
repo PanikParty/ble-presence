@@ -77,15 +77,47 @@ The collector is the single point of failure: if `:8093` is down, sensors
 buffer locally (bounded, drop-oldest) and flush when it returns. Check
 `systemctl status ble-collector` and `journalctl -u ble-collector`.
 
-### Dashboard 500s on every endpoint
-Almost always SQLite WAL permissions, not a missing DB. Symptoms:
-`sqlite3.OperationalError: unable to open database file`.
+### Dashboard 500s *periodically* on /api/radar (the WAL trap)
+Symptom: intermittent 500s, not constant. `sqlite3.OperationalError: unable to
+open database file` from `radar.py`. Other endpoints may work at the same time.
 
-WAL mode requires readers to create/lock `-wal` and `-shm` siblings. Causes:
-1. `ReadOnlyPaths=` on the data dir in the unit file — **do not use it**;
-   rely on SQLite's `mode=ro` URI instead.
-2. Data-dir permissions too tight after a re-`mkdir`. Fix:
-   `chmod 775 /root/.ble-presence`
+**Mechanism.** `ble.db` is in WAL mode. When the collector checkpoints, SQLite
+deletes `-wal` and `-shm`. The next reader must then **create** them — and even
+a `mode=ro` connection needs write permission on the *directory* to do that. So
+a read-only view of the data dir works while `-wal` exists and fails right after
+each checkpoint. Hence "periodic".
+
+**Two settings cause it. Do not use either:**
+- `ReadOnlyPaths=/root/.ble-presence`
+- `ProtectHome=read-only` (also makes `/root` read-only — this one is easy to
+  add for hardening without realising it breaks WAL)
+
+**Fix:** keep `ProtectHome=read-only` for the rest of `/root`, and carve out the
+data dir:
+```ini
+ProtectHome=read-only
+ReadWritePaths=/root/.ble-presence
+```
+Read-only enforcement comes from the app's `mode=ro` URI (SQLite-enforced), not
+the mount.
+
+**Diagnose** with `docs/diagnose-wal-permissions.py` — run it normally, then
+inside the service sandbox:
+```bash
+PID=$(systemctl show -p MainPID --value ble-dash.service)
+nsenter -t $PID -m -p -- /usr/bin/python3 docs/diagnose-wal-permissions.py
+```
+Compare `dir writable=` and `wal exists=` between the two. `writable=False`
+inside the sandbox is the smoking gun.
+
+**Test the fix properly** by *deleting* the WAL files first — otherwise they
+exist and hide the bug:
+```bash
+systemctl stop ble-dash
+rm -f /root/.ble-presence/ble.db-wal /root/.ble-presence/ble.db-shm
+systemctl start ble-dash
+curl -s -o /dev/null -w '%{http_code}\n' 'localhost:8092/api/radar?window=120'
+```
 
 ### A sensor wedges (Intel AX201 stuck scan state)
 **Symptom.** No sightings for hours, while `Discovering` is `1` and every
