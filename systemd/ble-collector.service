@@ -1,0 +1,23 @@
+[Unit]
+Description=BLE Presence Collector (central ingest + storage)
+Documentation=file:/opt/ble-presence/docs/INGEST-PROTOCOL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/ble-presence
+ExecStart=/usr/bin/python3 /opt/ble-presence/collector/collector.py --host 0.0.0.0 --port 8093
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ble-collector
+
+# The DB lives in /root/.ble-presence; keep the unit simple and let it run as
+# root rather than fighting SELinux contexts on a data dir under /root.
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

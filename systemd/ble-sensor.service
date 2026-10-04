@@ -1,0 +1,28 @@
+[Unit]
+Description=BLE Presence Sensor (scans BLE, pushes to collector)
+Documentation=file:/opt/ble-presence/docs/INGEST-PROTOCOL.md
+After=network-online.target bluetooth.target
+Wants=network-online.target bluetooth.target
+Requires=bluetooth.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+WorkingDirectory=/opt/ble-presence
+Environment=BLE_SENSOR_ID=g9
+Environment=BLE_COLLECTOR_URL=http://192.168.2.144:8093/ingest
+Environment=BLE_STATE_DIR=/root/.ble-presence
+# Invoke via the interpreter: a script living in /root carries admin_home_t,
+# which systemd (init_t) is not permitted to execute directly under SELinux.
+# /usr/bin/python3 is bin_t and execs the script in-process.
+ExecStart=/usr/bin/python3 /opt/ble-presence/sensor/ble-presence-sensor.py start
+Restart=always
+RestartSec=10
+WatchdogSec=300
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ble-sensor
+
+[Install]
+WantedBy=multi-user.target

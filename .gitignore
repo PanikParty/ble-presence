@@ -1,0 +1,14 @@
+# Runtime state — never commit
+*.db
+*.db-wal
+*.db-shm
+*.log
+health.json
+sensor-health.json
+buffer.jsonl
+daemon.pid
+*.bak
+*.bak.*
+.venv/
+__pycache__/
+*.pyc

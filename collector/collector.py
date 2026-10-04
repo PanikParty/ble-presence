@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""
+BLE Presence Collector — central ingest + storage for distributed BLE sensors.
+
+Sensors (Linux/BlueZ today, ESP32 later) POST sightings here. This service owns
+the database; sensors hold no durable state. Runs on g9.
+
+Endpoints:
+  POST /ingest          accept a batch of sightings from a sensor
+  GET  /health          collector liveness
+  GET  /sensors         registry of known sensors + last-seen + counters
+  GET  /stats           aggregate DB statistics
+  GET  /api/sites       (compat shim so the index can probe this service)
+
+Listens on 0.0.0.0:8093 by default. Unauthenticated per LAN convention.
+"""
+
+import argparse
+import json
+import sqlite3
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+DB_PATH = Path("/root/.ble-presence/ble.db")
+MAX_BATCH = 500            # hard reject above this; protocol says 100
+MAX_BODY = 4 * 1024 * 1024  # 4 MB request cap
+SKEW_WARN_SECONDS = 300
+
+# ---------------------------------------------------------------------------
+#  Schema
+# ---------------------------------------------------------------------------
+
+# Schema lives in ensure_schema(), which must order CREATE TABLE -> ALTER TABLE
+# -> CREATE INDEX so a legacy DB migrates in place. See its docstring.
+
+
+def connect(write=True):
+    """Open the DB. Collectors need write access; readers should pass ro."""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if write:
+        conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=15000")
+        return conn
+    uri = f"file:{DB_PATH}?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=10.0)
+
+
+def ensure_schema():
+    """Create the schema, then migrate a legacy DB in place.
+
+    Order matters: the legacy ble.db has a `sightings` table WITHOUT sensor_id.
+    `SCHEMA` contains a CREATE INDEX on sensor_id, which fails on that table
+    before the ALTER TABLE adds the column. So: create tables first, add any
+    missing columns, and only then create indexes.
+    """
+    conn = connect()
+    try:
+        # 1. Tables only — no indexes that depend on migrated columns.
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS sightings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sensor_id TEXT NOT NULL DEFAULT 'unknown',
+                address TEXT NOT NULL,
+                name TEXT DEFAULT '',
+                rssi INTEGER NOT NULL,
+                seen_at REAL NOT NULL,
+                received_at REAL NOT NULL,
+                tx_power INTEGER,
+                manufacturer_data TEXT DEFAULT '',
+                service_uuids TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS sensors (
+                sensor_id TEXT PRIMARY KEY,
+                sensor_kind TEXT DEFAULT 'unknown',
+                first_seen_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                last_ingest_at REAL,
+                total_sightings INTEGER DEFAULT 0,
+                total_batches INTEGER DEFAULT 0,
+                last_health TEXT DEFAULT '',
+                remote_addr TEXT DEFAULT ''
+            );
+            -- presence_log is the per-device rollup the radar view reads. The
+            -- collector maintains it on ingest so it stays correct across
+            -- multiple sensors. Create it here for a fresh DB.
+            CREATE TABLE IF NOT EXISTS presence_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                address TEXT NOT NULL,
+                device_name TEXT DEFAULT '',
+                first_seen REAL NOT NULL,
+                last_seen REAL NOT NULL,
+                max_rssi INTEGER DEFAULT -127,
+                sighting_count INTEGER DEFAULT 0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_presence_addr ON presence_log(address);
+            CREATE INDEX IF NOT EXISTS idx_presence_last_seen ON presence_log(last_seen);
+        """)
+
+        # 2. Add columns a pre-existing legacy table is missing. Historical rows
+        #    are attributed to g9-local rather than dropped.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(sightings)")}
+        if "sensor_id" not in cols:
+            conn.execute("ALTER TABLE sightings ADD COLUMN sensor_id TEXT DEFAULT 'g9-local'")
+            conn.execute("UPDATE sightings SET sensor_id='g9-local' WHERE sensor_id IS NULL")
+        if "received_at" not in cols:
+            conn.execute("ALTER TABLE sightings ADD COLUMN received_at REAL")
+            conn.execute("UPDATE sightings SET received_at=seen_at WHERE received_at IS NULL")
+        if "tx_power" not in cols:
+            conn.execute("ALTER TABLE sightings ADD COLUMN tx_power INTEGER")
+        conn.commit()
+
+        # 3. Indexes last, now that every referenced column exists.
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sightings_addr_time ON sightings(address, seen_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sightings_sensor_time ON sightings(sensor_id, seen_at)")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+#  Ingest
+# ---------------------------------------------------------------------------
+
+def ingest(body: dict, remote_addr: str) -> tuple[int, dict]:
+    """Validate + persist one batch. Returns (http_status, response_dict)."""
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "error": "body must be an object"}
+
+    sensor_id = str(body.get("sensor_id") or "").strip().lower()
+    if not sensor_id:
+        return 400, {"ok": False, "error": "sensor_id required"}
+    sensor_kind = str(body.get("sensor_kind") or "unknown")[:32]
+
+    batch = body.get("batch")
+    if batch is None:
+        return 400, {"ok": False, "error": "batch required (may be empty list)"}
+    if not isinstance(batch, list):
+        return 400, {"ok": False, "error": "batch must be a list"}
+    if len(batch) > MAX_BATCH:
+        return 413, {"ok": False, "error": f"batch too large ({len(batch)} > {MAX_BATCH})"}
+
+    now = time.time()
+    rows = []
+    skews = 0
+    for item in batch:
+        if not isinstance(item, dict):
+            continue
+        addr = str(item.get("address") or "").strip().upper()
+        if not addr:
+            continue
+        try:
+            rssi = int(item.get("rssi", -127))
+        except (TypeError, ValueError):
+            continue
+        try:
+            seen_at = float(item.get("seen_at") or now)
+        except (TypeError, ValueError):
+            seen_at = now
+        # Clamp absurd timestamps rather than store them: a sensor with a wildly
+        # wrong clock would otherwise poison every downstream time series.
+        if abs(seen_at - now) > 86400 * 365:
+            seen_at = now
+        if abs(seen_at - now) > SKEW_WARN_SECONDS:
+            skews += 1
+        try:
+            tx_power = int(item["tx_power"]) if item.get("tx_power") is not None else None
+        except (TypeError, ValueError):
+            tx_power = None
+        rows.append((
+            sensor_id, addr,
+            str(item.get("name") or "")[:128],
+            rssi, seen_at, now, tx_power,
+            str(item.get("manufacturer_data") or "")[:128],
+            str(item.get("service_uuids") or "")[:256],
+        ))
+
+    conn = connect()
+    try:
+        if rows:
+            conn.executemany(
+                """INSERT INTO sightings
+                   (sensor_id, address, name, rssi, seen_at, received_at,
+                    tx_power, manufacturer_data, service_uuids)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                rows,
+            )
+            # Maintain presence_log here, not on the sensor. The legacy daemon
+            # owned this table; in a distributed deployment no single sensor can
+            # (they see the same device independently, with different clocks).
+            # The radar view reads presence_log, so keeping it current is the
+            # collector's job. Upsert by address: first_seen is retained,
+            # last_seen/rssi advance, count accumulates across ALL sensors.
+            seen_by_addr = {}
+            for (_sid, addr, name, rssi, seen_at, _recv, _tx, _md, _su) in rows:
+                cur = seen_by_addr.get(addr)
+                if cur is None:
+                    seen_by_addr[addr] = [seen_at, seen_at, rssi, name, 1]
+                else:
+                    cur[0] = min(cur[0], seen_at)
+                    cur[1] = max(cur[1], seen_at)
+                    cur[2] = max(cur[2], rssi)
+                    if name and not cur[3]:
+                        cur[3] = name
+                    cur[4] += 1
+            conn.executemany(
+                """INSERT INTO presence_log
+                   (address, device_name, first_seen, last_seen, max_rssi, sighting_count)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(address) DO UPDATE SET
+                     device_name    = CASE WHEN excluded.device_name != ''
+                                           THEN excluded.device_name
+                                           ELSE presence_log.device_name END,
+                     first_seen     = MIN(presence_log.first_seen, excluded.first_seen),
+                     last_seen      = MAX(presence_log.last_seen, excluded.last_seen),
+                     max_rssi       = MAX(presence_log.max_rssi, excluded.max_rssi),
+                     sighting_count = presence_log.sighting_count + excluded.sighting_count""",
+                [(a, v[3][:128], v[0], v[1], v[2], v[4]) for a, v in seen_by_addr.items()],
+            )
+        health = body.get("health") or {}
+        health_txt = json.dumps(health)[:2000] if isinstance(health, dict) else ""
+        conn.execute(
+            """INSERT INTO sensors
+               (sensor_id, sensor_kind, first_seen_at, last_seen_at,
+                last_ingest_at, total_sightings, total_batches, last_health, remote_addr)
+               VALUES (?,?,?,?,?,?,1,?,?)
+               ON CONFLICT(sensor_id) DO UPDATE SET
+                 sensor_kind     = excluded.sensor_kind,
+                 last_seen_at    = excluded.last_seen_at,
+                 last_ingest_at  = excluded.last_ingest_at,
+                 total_sightings = sensors.total_sightings + excluded.total_sightings,
+                 total_batches   = sensors.total_batches + 1,
+                 last_health     = excluded.last_health,
+                 remote_addr     = excluded.remote_addr""",
+            (sensor_id, sensor_kind, now, now, now, len(rows), health_txt, remote_addr),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    resp = {
+        "ok": True,
+        "accepted": len(rows),
+        "sensor_id": sensor_id,
+        "server_time": now,
+    }
+    if skews:
+        resp["clock_skew_warnings"] = skews
+    return 200, resp
+
+
+def sensor_registry(stale_after=180) -> list[dict]:
+    conn = connect(write=False)
+    try:
+        now = time.time()
+        out = []
+        for r in conn.execute(
+            """SELECT sensor_id, sensor_kind, first_seen_at, last_seen_at,
+                      last_ingest_at, total_sightings, total_batches,
+                      last_health, remote_addr
+               FROM sensors ORDER BY sensor_id"""
+        ):
+            last = r[4] or r[3]
+            out.append({
+                "sensor_id": r[0],
+                "sensor_kind": r[1],
+                "first_seen_at": r[2],
+                "last_seen_at": r[3],
+                "last_ingest_at": r[4],
+                "seconds_since_ingest": round(now - last, 1) if last else None,
+                "stale": (now - last) > stale_after if last else True,
+                "stale_after_seconds": stale_after,
+                "total_sightings": r[5],
+                "total_batches": r[6],
+                "last_health": json.loads(r[7]) if r[7] else None,
+                "remote_addr": r[8],
+            })
+        return out
+    finally:
+        conn.close()
+
+
+def db_stats() -> dict:
+    conn = connect(write=False)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM sightings").fetchone()[0]
+        devices = conn.execute("SELECT COUNT(DISTINCT address) FROM sightings").fetchone()[0]
+        newest = conn.execute("SELECT MAX(seen_at) FROM sightings").fetchone()[0]
+        bysensor = [
+            {"sensor_id": r[0], "sightings": r[1], "devices": r[2], "last": r[3]}
+            for r in conn.execute(
+                """SELECT sensor_id, COUNT(*), COUNT(DISTINCT address), MAX(seen_at)
+                   FROM sightings GROUP BY sensor_id ORDER BY COUNT(*) DESC"""
+            )
+        ]
+        return {
+            "total_sightings": total,
+            "unique_devices": devices,
+            "newest_sighting_at": newest,
+            "newest_sighting_iso": (
+                datetime.fromtimestamp(newest, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                if newest else None
+            ),
+            "by_sensor": bysensor,
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+#  HTTP
+# ---------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ble-collector/1.0"
+
+    def log_message(self, format, *args):
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] {self.address_string()} {format % args}", flush=True)
+
+    def _send(self, status, payload):
+        blob = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(blob)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        try:
+            self.wfile.write(blob)
+        except BrokenPipeError:
+            pass
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self):
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        try:
+            if path in ("/", "/health"):
+                self._send(200, {"ok": True, "service": "ble-collector",
+                                 "server_time": time.time()})
+            elif path == "/sensors":
+                self._send(200, {"ok": True, "sensors": sensor_registry()})
+            elif path == "/stats":
+                self._send(200, {"ok": True, **db_stats()})
+            elif path == "/api/sites":
+                # Compat shim: the homelab index probes /api/sites on every
+                # registered endpoint. Answering it makes this service show up
+                # as healthy without special-casing the index.
+                self._send(200, {"ok": True, "name": "BLE Collector", "sites": []})
+            else:
+                self._send(404, {"ok": False, "error": "not found"})
+        except Exception as exc:
+            self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path != "/ingest":
+            self._send(404, {"ok": False, "error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                self._send(400, {"ok": False, "error": "empty body"})
+                return
+            if length > MAX_BODY:
+                self._send(413, {"ok": False, "error": "body too large"})
+                return
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw.decode("utf-8", "replace"))
+            except json.JSONDecodeError as exc:
+                self._send(400, {"ok": False, "error": f"invalid JSON: {exc}"})
+                return
+            remote = self.client_address[0]
+            status, payload = ingest(body, remote)
+            self._send(status, payload)
+        except Exception as exc:
+            self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
+def main():
+    global DB_PATH
+
+    ap = argparse.ArgumentParser(description="BLE Presence Collector")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8093)
+    ap.add_argument("--db", default=str(DB_PATH))
+    args = ap.parse_args()
+
+    DB_PATH = Path(args.db)
+    ensure_schema()
+
+    stats = db_stats()
+    print(f"BLE collector starting on {args.host}:{args.port}", flush=True)
+    print(f"DB: {DB_PATH}", flush=True)
+    print(f"  {stats['total_sightings']} sightings, {stats['unique_devices']} devices", flush=True)
+
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv.daemon_threads = True
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("shutting down", flush=True)
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()
