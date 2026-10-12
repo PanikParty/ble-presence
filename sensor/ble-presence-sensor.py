@@ -62,6 +62,13 @@ BUFFER_MAX = 5000          # drop-oldest ceiling so an outage cannot OOM us
 HEARTBEAT_INTERVAL = 60    # empty-batch heartbeat so the collector can see us
 HTTP_TIMEOUT = 10
 BACKOFF = [2, 4, 8, 30, 60]
+# Per-device last-known state, needed because BlueZ PropertiesChanged sends only
+# the changed fields (usually RSSI alone). Bounded because randomised MACs churn.
+DEVICE_CACHE_MAX = 2000
+# Proactively cycle the discovery session after this long even when sightings
+# are flowing — guards against a session that degrades without going silent.
+# 0 disables.
+HEALTHY_CYCLE_AFTER = 1800
 
 
 def now_iso(t=None):
@@ -81,6 +88,9 @@ class Sensor:
         self.buffer = deque(maxlen=BUFFER_MAX)
         self.lock = threading.Lock()
         self.start_time = time.time()
+        # Last-known field values per device. BlueZ PropertiesChanged carries
+        # only what changed, so partial updates are merged against this.
+        self.device_cache: dict[str, dict] = {}
 
         # Counters surfaced in health + heartbeat
         self.last_sighting_at = 0.0
@@ -238,47 +248,106 @@ class Sensor:
     # -- capture ----------------------------------------------------------
     def _on_interfaces_added(self, path, interfaces):
         if INTERFACE_DEVICE in interfaces:
-            self._capture(interfaces[INTERFACE_DEVICE])
+            self._capture(interfaces[INTERFACE_DEVICE], path)
 
     def _on_props_changed(self, interface, changed, invalidated, path):
         if interface == INTERFACE_DEVICE:
-            self._capture(changed)
+            self._capture(changed, path)
 
-    def _capture(self, props):
-        addr = str(props.get("Address", "")).strip().upper()
+    @staticmethod
+    def _addr_from_path(path):
+        """Recover a MAC address from a BlueZ object path.
+
+        BlueZ names device objects /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF.
+        This matters because PropertiesChanged does NOT include the Address
+        property — only what changed (typically just RSSI). Without this the
+        sensor records a device once on first sight and silently ignores every
+        later update: an initial burst, then permanent silence. Verified against
+        real BlueZ payloads on g9, orin1 and framework.
+        """
+        if not path:
+            return ""
+        leaf = str(path).rsplit("/", 1)[-1]
+        if not leaf.startswith("dev_"):
+            return ""
+        return leaf[4:].replace("_", ":").upper()
+
+    def _capture(self, props, path=None):
+        # Prefer the explicit property; fall back to the object path, which is
+        # the only source available on RSSI-only updates.
+        addr = str(props.get("Address", "")).strip().upper() or self._addr_from_path(path)
         if not addr:
             return
-        try:
-            rssi = int(props.get("RSSI", -127))
-        except (TypeError, ValueError):
+
+        # PropertiesChanged delivers only CHANGED fields. Merge onto the last
+        # known state so a partial update cannot erase fields it did not carry,
+        # and so an update with no RSSI does not record a bogus -127.
+        with self.lock:
+            known = self.device_cache.get(addr, {})
+
+        rssi = props.get("RSSI", known.get("rssi"))
+        if rssi is None:
             return
         try:
-            tx_power = int(props["TxPower"]) if props.get("TxPower") is not None else None
+            rssi = int(rssi)
+        except (TypeError, ValueError):
+            return
+        if rssi < -127 or rssi > 20:
+            return  # implausible; skip rather than poison the data
+
+        tx_power = props.get("TxPower", known.get("tx_power"))
+        try:
+            tx_power = int(tx_power) if tx_power is not None else None
         except (TypeError, ValueError):
             tx_power = None
 
+        name = str(props.get("Name", props.get("Alias", known.get("name", ""))))[:128]
+
+        uuids = props.get("UUIDs")
+        if uuids is None:
+            service_uuids = known.get("service_uuids", "")
+        else:
+            service_uuids = ",".join(str(u) for u in uuids)[:256]
+
+        # ManufacturerData is a dict {company_id: byte-array}. BlueZ may send
+        # several; take the lowest company id for a stable, deterministic result.
+        md = props.get("ManufacturerData")
+        if md:
+            try:
+                cid = min(int(k) for k in md.keys())
+                mfg = bytes(md[cid]).hex()[:128]
+            except Exception:
+                mfg = known.get("manufacturer_data", "")
+        else:
+            mfg = known.get("manufacturer_data", "")
+
         item = {
             "address": addr,
-            "name": str(props.get("Name", props.get("Alias", "")))[:128],
+            "name": name,
             "rssi": rssi,
             "seen_at": time.time(),
             "tx_power": tx_power,
-            "manufacturer_data": bytes(props.get("ManufacturerData", {})
-                                       .get(next(iter(props.get("ManufacturerData", {})), 0), b"")
-                                      ).hex()[:128] if props.get("ManufacturerData") else "",
-            "service_uuids": ",".join(str(u) for u in props.get("UUIDs", []))[:256],
+            "manufacturer_data": mfg,
+            "service_uuids": service_uuids,
         }
+
         with self.lock:
+            self.device_cache[addr] = item
+            # Bound the cache: randomised MACs churn, and an unbounded dict
+            # would grow without limit on a busy site.
+            if len(self.device_cache) > DEVICE_CACHE_MAX:
+                for stale in list(self.device_cache)[: DEVICE_CACHE_MAX // 4]:
+                    if stale != addr:
+                        self.device_cache.pop(stale, None)
             if len(self.buffer) == self.buffer.maxlen:
                 self.dropped_by_buffer += 1
             self.buffer.append(item)
+            should_flush = len(self.buffer) >= FLUSH_MAX_BATCH
         self.last_sighting_at = time.time()
 
         if self.verbose:
             self._log(f"seen {addr} rssi={rssi} name={item['name'][:24]}")
 
-        with self.lock:
-            should_flush = len(self.buffer) >= FLUSH_MAX_BATCH
         if should_flush:
             self._flush()
 
@@ -413,8 +482,28 @@ class Sensor:
             pass
 
     def _watchdog(self):
+        """Detect a scan that has stopped delivering and bring it back.
+
+        Two distinct failures look identical from the outside:
+
+        1. The adapter is wedged (re-arms fail outright).
+        2. The discovery session is "up" — Discovering reads True — but the
+           kernel has stopped delivering results. Seen on g9's Intel AX201 with
+           `Bluetooth: hci0: Received unexpected HCI Event 0x00` in dmesg. The
+           radio itself was fine; the session was dead.
+
+        `Discovering` cannot distinguish these, so this uses the only signal
+        that cannot lie: whether sightings are actually arriving. A session is
+        treated as suspect on silence alone, regardless of what BlueZ claims.
+        Re-arming on a dead-but-reported-live session is what recovers case 2.
+
+        A periodic healthy-session cycle also guards against slow degradation
+        that never quite trips the silence threshold.
+        """
         now = time.time()
         silent = now - self.last_sighting_at if self.last_sighting_at else STALE_AFTER + 1
+        rearmed = False
+
         if silent > STALE_AFTER:
             if self.rearm_attempts >= WEDGED_AFTER_FAILURES:
                 if not self.wedged_logged:
@@ -426,6 +515,19 @@ class Sensor:
                     return True
             if now - self.last_rearm_at >= WATCHDOG_INTERVAL:
                 self._rearm_discovery(f"no sightings for {silent/60:.1f} min")
+                rearmed = True
+        elif (HEALTHY_CYCLE_AFTER
+              and now - max(self.last_rearm_at, self.start_time) > HEALTHY_CYCLE_AFTER):
+            # Proactive cycle while things look healthy. Cheap insurance against
+            # a session that degrades without ever going fully silent.
+            self._log("proactive discovery cycle (session age limit)")
+            self._rearm_discovery("scheduled cycle")
+            rearmed = True
+
+        if rearmed:
+            self._log("discovery session refreshed; health rewritten")
+        # Always refresh the health file: a stale file makes the service look
+        # dead to external monitors even while it is working.
         self._write_health()
         return True
 
