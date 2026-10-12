@@ -7,39 +7,68 @@ stored. That works until you want a *second* vantage point — and it made the
 health question unanswerable, because there was no way to tell "nothing is
 nearby" from "the scanner is dead."
 
-The measurement that forced the change:
+### Measured capture, all sensors running (authoritative)
 
-| Host | Ads/min | Unique devices | Median gap | Median RSSI | Adapter |
-|------|---------|---------------|------------|-------------|---------|
-| **G9** (.144) | **5.8** | 20 | 7.04 s | −85 (best) | Intel AX201 |
-| **Framework** (.195) | **11.0** | 31 | 3.68 s | −96 | Intel AX211 |
-| **Orin1** (.180) | **10.2** | 39 | 2.47 s | −101 | Realtek USB |
+| Host | ads/min | share | avg RSSI | Adapter |
+|------|---------|-------|----------|---------|
+| **framework** | **9.32** | **66.1%** | −80 | MediaTek Wireless_Device |
+| g9 | 7.96 | 31.2% | −77.5 | Intel AX201 |
+| orin1 | 0.38 | 2.7% | −99.3 | IMC/Realtek USB |
+| proxmox1 | not deployed | — | — | Intel AX211 |
 
-Identical 300-second LE scans, run from the same location.
+Measured over a common window with every sensor live. **framework is the
+strongest node and should be primary.**
 
-Two things stood out:
+### ⚠ Earlier short-window measurements were misleading
 
-1. **G9 captures roughly half as much as its neighbours.** Same room, same
-   time window. The difference survived a longer 300 s run, so it is not
-   sampling noise.
-2. **G9 had the *best* median RSSI but the *fewest* devices.** That inverts the
-   obvious "weak signal" explanation. G9 hears nearby devices well but fails to
-   detect devices further out — a sensitivity / scan-duty-cycle limit, not
-   interference. An earlier hypothesis that G9 suffered from a weak RF
-   environment was **wrong** and was refuted by the observation that the
-   Framework sits centimetres away (thanks, Alex).
+A 300-second test initially ranked orin1 first:
 
-**Decision:** Orin1 is the primary sensor; G9 is secondary. The collector stays
-on G9, because G9's *radio* is weak but its *disk and network* are the best of
-the three — and the collector does no scanning.
+| Host | Ads/min (300s test) | Devices | Median gap |
+|------|--------------------|---------|-----------|
+| G9 | 5.8 | 20 | 7.04 s |
+| Framework | 11.0 | 31 | 3.68 s |
+| Orin1 | 10.2 | 39 | 2.47 s |
+
+That ranking did not survive longer observation. Over days of continuous data
+orin1 collapsed to **0.38 ads/min (2.7%)** while framework held at 9.32
+(66%). Two lessons:
+
+1. **Short BLE windows are not reliable for ranking nodes.** Advertising is
+   bursty; a 5-minute sample can easily invert the true ordering. Rank on hours
+   or days of accumulated data, not minutes.
+2. **A node can look healthy while contributing almost nothing.** `Discovering:
+   True` and a green health state say nothing about capture volume. Only the
+   per-sensor sighting counts in the common window do.
+
+### The capture bug that made this hard to see
+
+Every sensor stalled after an initial burst. Cause: BlueZ's `PropertiesChanged`
+carries only the **changed** properties — typically RSSI alone — and never
+includes `Address`. The capture path began with a guard that returned early
+when Address was missing, so every RSSI update was silently dropped. A device
+was recorded **once** on first sight and never again.
+
+Verified by logging raw signal payloads: 13 `InterfacesAdded` signals all
+carried Address; 13 `PropertiesChanged` signals carried none (keys were
+`['RSSI']` / `['RSSI','TxPower']`).
+
+The fix recovers the address from the BlueZ object path
+(`/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`) and merges partial updates onto a
+bounded per-device cache, so an RSSI-only update cannot blank out the name and
+a non-RSSI update cannot store a bogus −127.
+
+**Decision:** framework primary, g9 secondary, orin1 tertiary (keep it — it
+costs nothing and occasionally sees a device the others miss). The collector
+stays on g9, because g9's radio is adequate and the collector does no scanning;
+its disk and network are the best available.
 
 ## Topology
 
 ```
-  ESP32 nodes (planned)        orin1 (PRIMARY)          g9 (SECONDARY)
-        │                            │                        │
-        │  POST /ingest              │  POST /ingest          │  POST /ingest
-        └──────────────┬─────────────┴───────────┬────────────┘
+  ESP32 nodes (planned)   framework (PRIMARY)    g9 (SECONDARY)   orin1
+        │                       │                     │              │
+        │  POST /ingest         │  POST /ingest       │  POST /ingest│
+        └───────────┬───────────┴──────────┬──────────┴──────────────┘
                        ▼                         ▼
               ┌───────────────────────────────────────────┐
               │  ble-collector      g9:8093               │

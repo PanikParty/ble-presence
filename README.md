@@ -7,9 +7,15 @@ collector and a live dashboard. Built to grow to cheap ESP32 nodes.
 
 | Node | Host | Role | Adapter | Measured capture |
 |------|------|------|---------|------------------|
-| orin1 | 192.168.2.180 | **primary** | Realtek USB (HCI 5.1) | ~10.2 ads/min |
-| g9 | 192.168.2.144 | secondary | Intel AX201 | ~5.8 ads/min |
+| framework | 192.168.2.195 | **primary** | MediaTek | 9.32 ads/min (66%) |
+| g9 | 192.168.2.144 | secondary | Intel AX201 | 7.96 ads/min (31%) |
+| orin1 | 192.168.2.180 | tertiary | IMC/Realtek USB | 0.38 ads/min (2.7%) |
+| proxmox1 | 192.168.2.207 | not deployed | Intel AX211 | — |
 | *(esp32)* | — | planned | — | — |
+
+Capture figures are measured with all sensors live in a common window. Note
+that short test windows rank these nodes differently and **wrongly** — see
+`docs/ARCHITECTURE.md`.
 
 Collector and dashboard both run on **g9** (`:8093` ingest, `:8092` UI).
 

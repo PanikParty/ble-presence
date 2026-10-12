@@ -6,8 +6,9 @@ the DB; a dashboard reads it. See `docs/ARCHITECTURE.md`.
 | Component | Host | Unit | Port |
 |-----------|------|------|------|
 | Collector (owns `ble.db`) | g9 (.144) | `ble-collector.service` | 8093 |
-| Sensor — **primary** | orin1 (.180) | `ble-sensor.service` | — |
+| Sensor — **primary** | framework (.195) | `ble-sensor.service` | — |
 | Sensor — secondary | g9 (.144) | `ble-sensor.service` | — |
+| Sensor — tertiary | orin1 (.180) | `ble-sensor.service` | — |
 | Dashboard + radar | g9 (.144) | `ble-dash.service` | 8092 |
 
 Data: `/root/.ble-presence/ble.db` (g9) · sensor state on orin1:
@@ -127,6 +128,36 @@ returns `Busy`, and `dmesg` shows `Opcode 0x0402 failed: -16`.
 This is a kernel-level adapter wedge; no software fix works. **Reboot the host.**
 The collector and other sensors keep running — only that node drops out, and
 the dashboard reports `DEGRADED` rather than failing entirely.
+
+### A sensor stops capturing after an initial burst
+**Symptom.** A node records a handful of devices right after start, then its
+sighting count freezes while `Discovering` stays `True` and the health file says
+`HEALTHY`. Counts in `/stats` stop rising.
+
+**Cause (fixed).** BlueZ's `PropertiesChanged` signal carries only the *changed*
+properties — usually just `RSSI` — and **never** includes `Address`. A capture
+path that requires `Address` drops every update, so each device is logged once
+on `InterfacesAdded` and never again.
+
+**If you see this again**, log the raw signal contents to confirm what BlueZ is
+actually sending (`docs/diagnose-props.py`). Expect `InterfacesAdded` to carry
+Address and `PropertiesChanged` not to. The sensor recovers the address from
+the BlueZ object path (`dev_AA_BB_CC_DD_EE_FF`).
+
+**Watch for it with:**
+```bash
+python3 /root/ble-presence/verify_continuous.py
+```
+That samples repeatedly and fails if any sensor's counts stop rising — a single
+snapshot cannot detect this class of bug.
+
+### A sensor looks healthy but contributes almost nothing
+`Discovering: True` and a green health state say nothing about capture *volume*.
+Rank nodes on accumulated data, never on a short window:
+```bash
+python3 /root/ble-presence/compare_sensors.py
+```
+Short BLE windows are bursty and will happily invert the true ordering.
 
 ### Radar shows no devices
 The radar reads `presence_log`, which the **collector** maintains on ingest.
