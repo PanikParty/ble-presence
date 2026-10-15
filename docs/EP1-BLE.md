@@ -24,7 +24,25 @@ The USB-connected Everything Presence One has been converted into a Wi-Fi BLE de
 | Dashboard | `http://192.168.2.144:8092/` |
 | Radar | `http://192.168.2.144:8092/radar` |
 
-Only this test unit was changed. The other five units remain untouched.
+Two EP1s now feed the collector through independent bridge processes:
+
+| Sensor ID | Wi-Fi MAC | ESPHome hostname | Observed DHCP IP | Bridge unit |
+|---|---|---|---|---|
+| `ep1-20f218` | `A8:42:E3:20:F2:18` | `everything-presence-one-20f218.local` | `192.168.2.121` | `ble-esphome-ep1.service` |
+| `ep1-d7231c` | `E0:5A:1B:D7:23:1C` | `everything-presence-one-d7231c.local` | `192.168.2.188` | `ble-esphome@d7231c.service` |
+
+Use hostnames rather than assuming these DHCP addresses are permanent. The second
+unit uses the reusable template and its own `/etc/ble-presence/d7231c.env`; no
+shared bridge-code change was needed. Keep each sensor ID stable when relocating
+its physical unit. USB supplies power; data travels over Wi-Fi.
+
+The second unit's original app0 and partition table matched the first unit's
+pre-conversion baseline byte-for-byte. Its own full flash was privately backed up
+and verified, then only its app0 was updated. After conversion and device/service
+restart tests, all six presence/environmental readings remained available and
+actual BLE sightings resumed automatically. The first bridge PID stayed unchanged
+and its sightings continued increasing throughout. These checks do not establish
+a physical PCB revision or guarantee identical hardware in the remaining units.
 
 ## Why this works
 
@@ -89,6 +107,20 @@ cd /root/ble-presence/esphome_bridge
 Dependencies are pinned in `requirements.txt`; the complete tested deployment environment is recorded in `requirements.lock`. The installed runtime uses system Python 3.14 in an isolated `/opt` virtualenv. Source implementation and service configuration were generated with Claude Sonnet 4.6; hardware work, deployment and execution were independently performed by the parent agent.
 
 ## Reproduce on another EP1
+
+**Provision Wi-Fi before switching away from the original captive-portal
+firmware.** The tested BLE image contains Improv serial/Bluetooth provisioning but
+no legacy captive portal/fallback AP; a second-unit trial confirmed that its old
+setup hotspot did not appear on that image. If already converted without a usable
+secure Improv path, restore only that same unit's verified original app partition,
+verify the restore, provision through its original portal, and reapply the BLE
+application while preserving its newly saved NVS. Never clone another unit's NVS
+or request the Wi-Fi password in chat.
+
+**Two CH340 adapters can share the same `/dev/serial/by-id/` alias.** Identify the
+new device using its kernel USB attachment event and `/dev/serial/by-path/`
+topology, then confirm its actual chip MAC before a write. Do not assume that a
+shared by-id link still refers to the first sensor.
 
 1. Attach **one unit at a time** and identify its chip/MAC, flash geometry, PCB/module variant and existing sensor wiring. CH340 bridges may lack unique USB serial numbers, so do not trust a shared by-id name when several units are attached.
 2. Back up that unit's full flash into a private directory and verify it before any erase/write. Its flash contains Wi-Fi credentials; never publish it or clone it onto other units.
