@@ -12,3 +12,17 @@ daemon.pid
 .venv/
 __pycache__/
 *.pyc
+
+# --- Secrets and per-unit environment files ---
+.env
+.env.*
+!.env.example
+*.env
+
+# --- Firmware and capture artefacts (never commit) ---
+*.bin
+*.elf
+*.jsonl
+captures/
+backups/
+ep1-lab/

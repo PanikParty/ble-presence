@@ -1,5 +1,10 @@
 # EP1 as a BLE detector
 
+For reusable bridge installation, CLI options, offline tests and a separate
+service instance for each additional sensor, see
+[the ESPHome bridge setup guide](../esphome_bridge/README.md). The commands below
+also document the original, still-running G9 deployment.
+
 ## Working deployment
 
 The USB-connected Everything Presence One has been converted into a Wi-Fi BLE detector without discarding its mmWave, PIR or environmental sensors.
@@ -64,8 +69,14 @@ The vendor firmware deliberately delays BLE initialization on boot while it chec
 
 The collector receives empty heartbeats at 60-second intervals even while the EP1 is disconnected. HTTP failures retain unacknowledged observations and use capped retry backoff. Buffering is **in RAM**, bounded to 2,000 selected observations; oldest observations are dropped on overflow and counted. Buffered data can be lost on a bridge process crash or restart. This is not a durable message queue. An ambiguous HTTP outcome can replay observations; collector ingest is append-only and does not enforce idempotency.
 
+A hardware dry-run still subscribes to the EP1's BLE feed. **Do not run it while
+this physical device is already used by the installed bridge or another BLE
+consumer.** Arrange that consumer's stop/start separately; omitting `--live`
+prevents collector writes, not subscription side effects. Publishing or running
+the offline tests does not require a hardware dry-run.
+
 ```bash
-# Read-only smoke test: no collector writes unless --live is supplied.
+# Bounded hardware smoke test, only with exclusive access to this EP1.
 /opt/ble-presence/esphome_bridge/.venv/bin/python \
   /opt/ble-presence/esphome_bridge/bridge.py \
   --host everything-presence-one-20f218.local --duration 20

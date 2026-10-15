@@ -21,6 +21,10 @@ Collector and dashboard both run on **g9** (`:8093` ingest, `:8092` UI).
 
 An Everything Presence One is now integrated through a G9 ESPHome bridge.
 See [the tested EP1 firmware, deployment and recovery guide](docs/EP1-BLE.md).
+For reusable installation and one service instance per sensor, start with the
+[ESPHome bridge setup guide](esphome_bridge/README.md). It includes a generic
+systemd template, per-device configuration example, pinned dependencies and
+offline tests. The existing G9 integration is not replaced by the template.
 Raw ESPHome packet counts are not directly comparable to BlueZ update counts.
 
 ## Architecture in one paragraph
