@@ -44,6 +44,12 @@ The bridge reports at most one actual observation per BLE address per 10 seconds
 
 These are bounded tests, not a claim of days-long stability or complete packet capture.
 
+## One BLE consumer per EP1
+
+Operate this tested firmware with the installed G9 bridge as its **sole BLE advertisement consumer**. In the lab, starting a second raw-BLE client for an isolated receiver test interrupted the main bridge's feed while the native API stayed connected and scanner status still said RUNNING. The exact firmware/API cause is not established. Restarting only the EP1 bridge restored continuous capture; a subsequent window added 77 observations and all 35 recent EP1 addresses appeared in the radar API.
+
+Do not run parallel raw-advertisement diagnostics or a second Bluetooth-proxy consumer against this same unit while the service is active. For diagnostics, stop the EP1 bridge first and restart it when done. Ordinary sensor-state readback was also tested, but do not assume multiple BLE consumers are safe. Watch `last_sighting_at` and its age, not just TCP connection or RUNNING status. This bridge reports a stale capture after 600 seconds without actual advertisements; it does not automatically take a BLE subscription back from another client.
+
 ## Operations
 
 ```bash
