@@ -1,0 +1,102 @@
+# EP1 as a BLE detector
+
+## Working deployment
+
+The USB-connected Everything Presence One has been converted into a Wi-Fi BLE detector without discarding its mmWave, PIR or environmental sensors.
+
+| Item | Value |
+|---|---|
+| Sensor ID | `ep1-20f218` |
+| ESPHome hostname | `everything-presence-one-20f218.local` |
+| Observed DHCP address | `192.168.2.121` — rediscover if it changes |
+| Wi-Fi MAC | `A8:42:E3:20:F2:18` |
+| Bluetooth MAC | `A8:42:E3:20:F2:1A` |
+| Native API | TCP 6053, existing LAN-only device configuration |
+| Firmware | ESPHome 2026.9.0 / EP1 project 1.2.17 |
+| G9 bridge unit | `ble-esphome-ep1.service` |
+| Deployed source | `/opt/ble-presence/esphome_bridge/bridge.py` |
+| Collector | `http://127.0.0.1:8093/ingest` |
+| Dashboard | `http://192.168.2.144:8092/` |
+| Radar | `http://192.168.2.144:8092/radar` |
+
+Only this test unit was changed. The other five units remain untouched.
+
+## Why this works
+
+The vendor BLE firmware exposes a **raw advertisement feed** through ESPHome's native API. On this tested firmware, `subscribe_bluetooth_le_advertisements` returned no parsed observations, but `subscribe_bluetooth_le_raw_advertisements` worked. A silent parsed feed must not be mistaken for a failed radio.
+
+The bridge decodes observed MAC, name, RSSI, manufacturer bytes, 16-bit service UUID lists and advertised transmit power. Timestamps are the G9 receive time of actual callbacks, not ESP uptime. It tags every persisted observation with a unique sensor ID. mmWave/PIR are kept as separate occupancy evidence and never fabricated into BLE sightings.
+
+The bridge reports at most one actual observation per BLE address per 10 seconds by default, while keeping an unsampled raw-frame counter. New addresses are reported immediately and batches flush on 25 selected observations or five seconds. This reduces SQLite growth; it is not a claim that every radio packet is persisted. Modern BLE addresses can rotate, so address counts are not counts of people or physical devices. RSSI is not a reliable metric distance, and the existing radar's angle remains cosmetic rather than a measured bearing.
+
+## Verified results
+
+- Full 4 MB device flash backed up privately and independently verified against device flash.
+- Application-only update independently verified; original bootloader, partition table, Wi-Fi NVS, EEPROM and OTA-selection data retained.
+- Native capture: 2,868 real raw observations across 35 addresses in 119.78 seconds.
+- Bounded live collector test: 1,827 raw observations, 189 selected observations committed across 32 addresses, zero buffer drops. Real named examples included a Hue Lamp. Collector and dashboard APIs both read back the EP1.
+- 29 unit/regression tests pass, including malformed data, schema field names, ACK validation, batching, dropped-buffer accounting, custom sampling interval, actual concurrent-arrival retention, heartbeat health and subscription cleanup. Regression tests were exercised against the defective predecessor before the corrected implementation.
+- A local-only HTTP integration test ran the actual bridge disconnected from ESPHome for 65 seconds; it still posted an empty heartbeat with `connected=false`, `discovering=false`, `stale=true`. No synthetic sightings were sent to production.
+- A local-only receiver returned HTTP 503 initially while the bridge received real EP1 advertisements, then recovered. The bridge retained and drained 80 selected real observations, with zero remaining queued and zero drops. The production collector was not stopped.
+- EP1 restart while the installed bridge was running: the **same bridge PID** reconnected automatically, reported scanner-not-running during BLE initialization, then resumed real ingest. New data and healthy scanner status were verified after 35.5 seconds.
+- Bridge service restart: PID changed and actual collector totals increased from 400 to 430 within the verification window. The unit is enabled for G9 startup; a full G9 reboot was not performed.
+- mmWave, PIR, Occupancy, Temperature, Humidity and Illuminance remained readable after conversion and restart tests.
+
+These are bounded tests, not a claim of days-long stability or complete packet capture.
+
+## Operations
+
+```bash
+systemctl status ble-esphome-ep1.service
+journalctl -u ble-esphome-ep1.service --since '10 minutes ago'
+curl -s http://127.0.0.1:8093/sensors
+```
+
+Check both collector freshness and embedded device health. A fresh bridge heartbeat is not proof that the radio is capturing; `connected`, `discovering`, `stale` and `last_sighting_at` describe the EP1 itself.
+
+The vendor firmware deliberately delays BLE initialization on boot while it checks firmware metadata over HTTPS. The observed sequence was `IDLE -> STARTING -> RUNNING`. Do not call the node dead immediately after power-up. Periodic vendor update checks can also pause BLE temporarily.
+
+The collector receives empty heartbeats at 60-second intervals even while the EP1 is disconnected. HTTP failures retain unacknowledged observations and use capped retry backoff. Buffering is **in RAM**, bounded to 2,000 selected observations; oldest observations are dropped on overflow and counted. Buffered data can be lost on a bridge process crash or restart. This is not a durable message queue. An ambiguous HTTP outcome can replay observations; collector ingest is append-only and does not enforce idempotency.
+
+```bash
+# Read-only smoke test: no collector writes unless --live is supplied.
+/opt/ble-presence/esphome_bridge/.venv/bin/python \
+  /opt/ble-presence/esphome_bridge/bridge.py \
+  --host everything-presence-one-20f218.local --duration 20
+
+# Tests use synthetic fixtures/mocks only, never the production collector.
+cd /root/ble-presence/esphome_bridge
+/opt/ble-presence/esphome_bridge/.venv/bin/python -m unittest -v test_bridge
+```
+
+Dependencies are pinned in `requirements.txt`; the complete tested deployment environment is recorded in `requirements.lock`. The installed runtime uses system Python 3.14 in an isolated `/opt` virtualenv. Source implementation and service configuration were generated with Claude Sonnet 4.6; hardware work, deployment and execution were independently performed by the parent agent.
+
+## Reproduce on another EP1
+
+1. Attach **one unit at a time** and identify its chip/MAC, flash geometry, PCB/module variant and existing sensor wiring. CH340 bridges may lack unique USB serial numbers, so do not trust a shared by-id name when several units are attached.
+2. Back up that unit's full flash into a private directory and verify it before any erase/write. Its flash contains Wi-Fi credentials; never publish it or clone it onto other units.
+3. Provision its intended Wi-Fi while its existing captive portal is available, then verify native API access and presence sensors.
+4. Check candidate firmware against that unit's sensor connections. The tested original EP1 project 1.1.7 used I2C SDA26/SCL25, PIR33, mmWave15, and SEN0395 UART TX13/RX14. The physical PCB revision of the test unit was not established, and a firmware metadata tag is not hardware identification. SEN0609/other revisions may require a different image.
+5. Validate the actual vendor OTA image and its adjacent manifest, checksum, ESP image integrity and partition fit. The legacy top-level BLE manifest was stale; do not rely only on its version label.
+6. Prefer an application-only update that preserves the unit's working provisioning. Inspect its actual partition table and OTA selection: the test unit selected app0 at `0x10000`, size `0x1c0000`, but that is not a universal flashing instruction.
+7. Verify that unit's BLE capability, scanner state and **actual raw advertisements**, then separately recheck mmWave/PIR/environmental entities and one restart.
+8. Give it a unique `--sensor-id` (e.g. a room label plus MAC suffix), its own host, and its own service instance. The collector auto-registers it. Do not reuse `ep1-20f218` for another physical unit.
+9. Place additional units in different rooms or zones rather than beside the existing office scanners. USB supplies power; the BLE data path is over Wi-Fi, so no Linux computer is required at the sensor location.
+
+Do not expose either the ESPHome API or unauthenticated collector to the internet. No Wi-Fi password belongs in this repository.
+
+## Test-unit firmware provenance and rollback
+
+Private working notes, hardware/collector proofs and per-unit backups are under `/root/ep1-lab/`; raw observations and backups are intentionally outside this repo.
+
+The verified pre-change backup is `/root/ep1-lab/20f218/prechange-verified-full.bin`, SHA256:
+
+`45b7a2ee199aa321557dc6b9823060abe321af518abc6e3258c4d6b735650814`
+
+The tested OTA application is 1,377,744 bytes, SHA256:
+
+`7803e91174905a82f8e209a73c4edd0e4b0f69df28a26c6b14f68e9b11033fbf`
+
+Vendor source: `EverythingSmartHome/everything-presence-one`, gh-pages tree `965d9ced0d8b61498124d446e8b21d0fc5081d10`, file `everything-presence-one-ble-esp32/everything-presence-one-esp32.ota.bin`, Git blob `0699dd575bee6ed842e57269953262f2d8f81b4d`.
+
+To disable only this integration, stop/disable `ble-esphome-ep1.service`; the Linux scanners, collector and dashboard are unaffected. For firmware rollback, restore the verified full image through esptool **only to this same physical MAC/unit**, then verify native API and sensors again. Do not use raw-block-device `dd`.
