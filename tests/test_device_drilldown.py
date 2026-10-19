@@ -130,6 +130,21 @@ class DeviceDrilldown(unittest.TestCase):
         self.assertEqual(d["sensors"], [])
         self.assertIn("no sightings", d["error"])
 
+    def test_detail_panel_is_rendered_inside_the_table_not_after_it(self):
+        """Guard the layout bug: the panel must expand as a row, not below 200 rows.
+
+        The first implementation put a container after #devwrap, which placed the
+        opened panel ~8,000 px below the fold — the click worked but the user saw
+        nothing happen. Assert the page ships the inline row template and no
+        page-level #devdetail container.
+        """
+        html = self.client.get("/").text
+        self.assertIn("tr.detailrow", html)
+        self.assertIn('colspan="7"', html)
+        self.assertNotIn('<div id="devdetail"></div>', html)
+        # the expanded row is concatenated straight after its own row
+        self.assertIn("return head + detail;", html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
