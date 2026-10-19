@@ -1,0 +1,135 @@
+"""Regression: /api/device must report per-receiver values, never blended.
+
+RSSI is only meaningful inside a single receiver, so the drill-in has to keep
+each sensor's numbers separate and label which sensor produced each row. These
+tests pin that contract (and the 404 shape for a device outside the window).
+
+Run with the dashboard venv (needs fastapi + httpx):
+    /opt/ble-dash/.venv/bin/python -m unittest discover -s tests -v
+"""
+import importlib.util
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "dashboard"))
+
+_TMP = tempfile.TemporaryDirectory()
+_DB = Path(_TMP.name) / "ble.db"
+
+_TABLES = """
+CREATE TABLE sightings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sensor_id TEXT NOT NULL DEFAULT 'unknown',
+    address TEXT NOT NULL, name TEXT DEFAULT '',
+    rssi INTEGER NOT NULL, seen_at REAL NOT NULL, received_at REAL NOT NULL,
+    tx_power INTEGER, manufacturer_data TEXT DEFAULT '', service_uuids TEXT DEFAULT ''
+);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL,
+    event_type TEXT NOT NULL, occurred_at REAL NOT NULL, rssi INTEGER
+);
+CREATE TABLE presence_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL,
+    device_name TEXT DEFAULT '', first_seen REAL NOT NULL, last_seen REAL NOT NULL,
+    max_rssi INTEGER DEFAULT -127, sighting_count INTEGER DEFAULT 0
+);
+"""
+
+
+def _build_db() -> None:
+    c = sqlite3.connect(str(_DB))
+    c.executescript(_TABLES)
+    now = time.time()
+    rows = [
+        # the same stationary tag, heard by two receivers at very different levels
+        ("alpha", "AA:BB:CC:DD:EE:FF", "Tag", -50, now - 10, now - 10, None, "acme1", ""),
+        ("alpha", "AA:BB:CC:DD:EE:FF", "Tag", -55, now - 5, now - 5, None, "acme1", ""),
+        ("beta", "AA:BB:CC:DD:EE:FF", "Tag", -88, now - 8, now - 6, -4, "beef", "0000fff0"),
+        ("alpha", "11:22:33:44:55:66", "Other", -70, now - 60, now - 60, None, "", ""),
+    ]
+    c.executemany(
+        """INSERT INTO sightings
+           (sensor_id, address, name, rssi, seen_at, received_at, tx_power,
+            manufacturer_data, service_uuids)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        rows,
+    )
+    c.commit()
+    c.close()
+
+
+_build_db()
+os.environ["BLE_DB"] = str(_DB)
+os.environ["BLE_HEALTH"] = str(Path(_TMP.name) / "health.json")
+
+_spec = importlib.util.spec_from_file_location("ble_dash_app", ROOT / "dashboard" / "app.py")
+assert _spec is not None and _spec.loader is not None
+dash = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(dash)
+
+from fastapi.testclient import TestClient  # noqa: E402  (import after env is set)
+
+
+class DeviceDrilldown(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(dash.app)
+
+    def get(self, address, **params):
+        return self.client.get("/api/device", params={"address": address, **params})
+
+    def test_per_sensor_values_stay_separate(self):
+        r = self.get("aa:bb:cc:dd:ee:ff", hours=24)  # lower-case input, upper-cased back
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertEqual(d["address"], "AA:BB:CC:DD:EE:FF")
+        self.assertTrue(d["available"])
+
+        by = {s["sensor_id"]: s for s in d["sensors"]}
+        self.assertEqual(set(by), {"alpha", "beta"})
+        self.assertEqual(by["alpha"]["sightings"], 2)
+        self.assertEqual(by["alpha"]["last_rssi"], -55)
+        self.assertEqual(by["alpha"]["best_rssi"], -50)
+        self.assertEqual(by["alpha"]["worst_rssi"], -55)
+        self.assertEqual(by["beta"]["last_rssi"], -88)
+        # the receivers disagree, and neither is blended into the other
+        self.assertNotEqual(by["alpha"]["avg_rssi"], by["beta"]["avg_rssi"])
+        # per-receiver payload values are reported as that receiver saw them
+        self.assertEqual(by["alpha"]["manufacturer_data"], "acme1")
+        self.assertEqual(by["beta"]["manufacturer_data"], "beef")
+        self.assertEqual(by["beta"]["service_uuids"], "0000fff0")
+        self.assertEqual(by["beta"]["last_tx_power"], -4)
+
+    def test_recent_rows_name_the_observing_sensor(self):
+        d = self.get("AA:BB:CC:DD:EE:FF", hours=24, limit=10).json()
+        self.assertEqual(len(d["recent"]), 3)
+        # newest first, each row attributed to the sensor that recorded it
+        self.assertEqual(d["recent"][0]["sensor_id"], "alpha")
+        self.assertEqual(d["recent"][1]["sensor_id"], "beta")
+        self.assertEqual(d["recent"][1]["rssi"], -88)
+        self.assertEqual(d["recent"][1]["received_lag_s"], 2.0)
+        self.assertTrue(all(r["seen_at_iso"] for r in d["recent"]))
+
+    def test_totals_span_all_time_while_sensors_respect_the_window(self):
+        d = self.get("AA:BB:CC:DD:EE:FF", hours=24).json()
+        self.assertEqual(d["totals"]["sightings_all_time"], 3)
+        self.assertEqual(d["totals"]["sightings_in_window"], 3)
+        self.assertEqual(d["totals"]["sensors_in_window"], 2)
+
+    def test_unknown_device_is_404_and_explicitly_unavailable(self):
+        r = self.get("DE:AD:BE:EF:00:01", hours=24)
+        self.assertEqual(r.status_code, 404)
+        d = r.json()
+        self.assertFalse(d["available"])
+        self.assertEqual(d["sensors"], [])
+        self.assertIn("no sightings", d["error"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
