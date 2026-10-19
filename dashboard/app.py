@@ -67,7 +67,7 @@ def clean_name(addr, name):
 radar.register(app, lambda: db(), lambda a, n: clean_name(a, n))
 
 
-def sensor_verdict(s: dict, data_silence_seconds: int = 180) -> tuple[str, str]:
+def sensor_verdict(s: dict, data_silence_seconds: int = 180, delivering_seconds: int = 60):
     """Derive (verdict, reason) for one registry row.
 
     Never trust a single field. The bridge's own ``connected`` flag lags a
@@ -77,9 +77,15 @@ def sensor_verdict(s: dict, data_silence_seconds: int = 180) -> tuple[str, str]:
     judged on four independent facts: the adapter's health, the contact clock
     (has the process phoned home at all?), discovery state, and the data clock
     (has anything actually been observed?).
+
+    The data clock wins ties: a node that delivered observations in the last
+    ``delivering_seconds`` cannot be STALLED just because one batch happened to
+    report ``discovering: false`` mid-reconnect. Without that guard a healthy
+    bridge flaps to STALLED for a few seconds every time it reconnects.
     """
     h = s.get("last_health") or {}
     data_age = s.get("seconds_since_data")
+    delivering = data_age is not None and data_age < delivering_seconds
     if h.get("wedged"):
         return "WEDGED", "Bluetooth adapter unresponsive; it needs a host-level reset."
     if h.get("connected") is False:
@@ -92,9 +98,9 @@ def sensor_verdict(s: dict, data_silence_seconds: int = 180) -> tuple[str, str]:
             "No check-in from this sensor's process for over 3 minutes — the bridge "
             "itself may be down. Last health payload is not evidence of current state."
         )
-    if h.get("discovering") is False:
+    if h.get("discovering") is False and not delivering:
         return "STALLED", "Discovery is not running on the adapter."
-    if h.get("stale"):
+    if h.get("stale") and not delivering:
         return "QUIET", (
             "Connected, but no advertisements within the sensor's own stale threshold."
         )
