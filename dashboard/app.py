@@ -327,6 +327,130 @@ def api_devices(hours: int = Query(24, ge=1, le=24 * 90), limit: int = Query(200
         c.close()
 
 
+@app.get("/api/device")
+def api_device(
+    address: str = Query(..., min_length=1, max_length=64),
+    hours: int = Query(24, ge=1, le=24 * 90),
+    limit: int = Query(25, ge=1, le=200),
+):
+    """Drill-in for one device: what EACH receiver recorded, plus the raw rows.
+
+    Readings are deliberately kept per sensor. RSSI is only meaningful inside a
+    single receiver — two nodes at different distances report different numbers
+    for the same stationary tag — so a blended figure would be an artefact of
+    geometry dressed up as signal strength. Counts, first/last, best/avg and the
+    latest raw values are therefore reported per sensor, never merged.
+    """
+    addr = address.strip().upper()
+    since = time.time() - hours * 3600
+    c = db()
+    try:
+        per = c.execute(
+            """select sensor_id,
+                      count(*)     as sightings,
+                      min(seen_at) as first_seen,
+                      max(seen_at) as last_seen,
+                      max(rssi)    as best_rssi,
+                      min(rssi)    as worst_rssi,
+                      avg(rssi)    as avg_rssi
+               from sightings
+               where address = ? and seen_at >= ?
+               group by sensor_id
+               order by sightings desc""",
+            (addr, since),
+        ).fetchall()
+
+        sensors = []
+        for r in per:
+            last = c.execute(
+                """select rssi, seen_at, tx_power, manufacturer_data, service_uuids
+                   from sightings
+                   where address = ? and sensor_id = ?
+                   order by seen_at desc limit 1""",
+                (addr, r["sensor_id"]),
+            ).fetchone()
+            nm = c.execute(
+                """select name from sightings
+                   where address = ? and sensor_id = ?
+                     and name is not null and name != ''
+                   order by seen_at desc limit 1""",
+                (addr, r["sensor_id"]),
+            ).fetchone()
+            sensors.append(
+                {
+                    "sensor_id": r["sensor_id"],
+                    "sightings": r["sightings"],
+                    "first_seen_iso": iso(r["first_seen"]),
+                    "last_seen_iso": iso(r["last_seen"]),
+                    "seconds_since": round(time.time() - r["last_seen"], 1),
+                    "best_rssi": r["best_rssi"],
+                    "worst_rssi": r["worst_rssi"],
+                    "avg_rssi": round(r["avg_rssi"], 1) if r["avg_rssi"] is not None else None,
+                    "last_rssi": last["rssi"] if last else None,
+                    "last_tx_power": last["tx_power"] if last else None,
+                    "last_name": clean_name(addr, nm[0] if nm else None),
+                    "manufacturer_data": (last["manufacturer_data"] or "") if last else "",
+                    "service_uuids": (last["service_uuids"] or "") if last else "",
+                }
+            )
+
+        recent = []
+        for r in c.execute(
+            """select sensor_id, rssi, seen_at, received_at, name, tx_power,
+                      manufacturer_data, service_uuids
+               from sightings
+               where address = ? and seen_at >= ?
+               order by seen_at desc limit ?""",
+            (addr, since, limit),
+        ):
+            recent.append(
+                {
+                    "sensor_id": r["sensor_id"],
+                    "rssi": r["rssi"],
+                    "tx_power": r["tx_power"],
+                    "name": clean_name(addr, r["name"]),
+                    "seen_at": r["seen_at"],
+                    "seen_at_iso": iso(r["seen_at"]),
+                    "seconds_since": round(time.time() - r["seen_at"], 1),
+                    "received_lag_s": (
+                        round(r["received_at"] - r["seen_at"], 1) if r["received_at"] else None
+                    ),
+                    "manufacturer_data": r["manufacturer_data"] or "",
+                    "service_uuids": r["service_uuids"] or "",
+                }
+            )
+
+        totals = c.execute(
+            """select count(*), min(seen_at), max(seen_at)
+               from sightings where address = ?""",
+            (addr,),
+        ).fetchone()
+
+        payload = {
+            "address": addr,
+            "window_hours": hours,
+            "limit": limit,
+            "sensors": sensors,
+            "recent": recent,
+            "totals": {
+                "sightings_all_time": totals[0],
+                "first_seen_iso": iso(totals[1]),
+                "last_seen_iso": iso(totals[2]),
+                "sensors_in_window": len(sensors),
+                "sightings_in_window": sum(s["sightings"] for s in sensors),
+            },
+        }
+        if not sensors:
+            payload.update(
+                {"available": False, "error": "no sightings for this device in the window"}
+            )
+            return JSONResponse(payload, status_code=404)
+        payload["available"] = True
+        return JSONResponse(payload)
+    finally:
+        c.close()
+
+
 @app.get("/api/events")
 def api_events(hours: int = Query(24, ge=1, le=24 * 90), limit: int = Query(300, ge=1, le=2000)):
     since = time.time() - hours * 3600
@@ -444,6 +568,19 @@ PAGE = r"""<!DOCTYPE html>
   .sig i{width:3px;background:var(--accent);border-radius:1px;opacity:.28}
   .sig i.on{opacity:1}
   .empty{color:var(--dim);padding:22px 4px;text-align:center;font-size:13px}
+  tr.rowlink{cursor:pointer}
+  tr.rowlink:focus{outline:2px solid var(--accent);outline-offset:-2px}
+  tbody tr.sel{background:#1b2430;box-shadow:inset 3px 0 0 var(--accent)}
+  .devdetail{margin-top:16px;border-top:1px solid var(--line);padding-top:14px}
+  .devdetail h3{margin:0 0 4px;font-size:13px}
+  .devdetail h4{margin:16px 0 6px;font-size:11px;text-transform:uppercase;
+                letter-spacing:.6px;color:var(--dim)}
+  .devsub{color:var(--dim);font-size:12px;margin-bottom:10px}
+  .note{color:var(--dim);font-size:12px;margin:8px 0 4px;line-height:1.45}
+  .val{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#b9c4d0}
+  .closebtn{float:right;background:transparent;border:1px solid var(--line);color:var(--dim);
+            border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer}
+  .closebtn:hover{color:#e6edf5;border-color:#3a4658}
   .warnbox{background:#3a2d10;border:1px solid #7d5f16;color:#e8d19a;
            padding:11px 14px;border-radius:9px;margin-bottom:18px;font-size:13px}
   .foot{color:var(--dim);font-size:12px;text-align:center;padding:10px 0 26px}
@@ -493,6 +630,7 @@ PAGE = r"""<!DOCTYPE html>
   <div class="card">
     <h2>Devices <span id="devcount" style="text-transform:none;letter-spacing:0"></span></h2>
     <div id="devwrap"><div class="empty">Loading…</div></div>
+    <div id="devdetail"></div>
   </div>
 
   <div class="card">
@@ -640,6 +778,8 @@ function renderStats(s){
   ).join('');
 }
 
+let selectedAddr = null;
+
 function renderDevices(rows){
   $('#devcount').textContent = `· ${rows.length} in window`;
   if (!rows.length){
@@ -649,7 +789,9 @@ function renderDevices(rows){
   $('#devwrap').innerHTML = `<table><thead><tr>
     <th>Device</th><th>Address</th><th>Signal</th><th>Best</th><th>Avg</th>
     <th>Sightings</th><th>Last seen</th></tr></thead><tbody>`
-    + rows.map(d => `<tr>
+    + rows.map(d => `<tr class="rowlink${d.address === selectedAddr ? ' sel' : ''}"
+        data-addr="${esc(d.address)}" tabindex="0" role="button"
+        title="Click to see what each sensor recorded">
       <td>${d.name ? `<span class="nm">${esc(d.name)}</span>` : '<span class="unnamed">unnamed</span>'}</td>
       <td class="mono" style="color:#8b98a5">${esc(d.address)}</td>
       <td>${bars(d.best_rssi)}</td>
@@ -658,6 +800,99 @@ function renderDevices(rows){
       <td>${d.sightings.toLocaleString()}</td>
       <td>${rel(d.minutes_since)}</td>
     </tr>`).join('') + '</tbody></table>';
+
+  document.querySelectorAll('#devwrap tbody tr.rowlink').forEach(tr => {
+    const open = () => toggleDevice(tr.dataset.addr);
+    tr.onclick = open;
+    tr.onkeydown = ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+    };
+  });
+}
+
+function toggleDevice(addr){
+  selectedAddr = (selectedAddr === addr) ? null : addr;
+  document.querySelectorAll('#devwrap tbody tr').forEach(tr =>
+    tr.classList.toggle('sel', tr.dataset.addr === selectedAddr));
+  const el = $('#devdetail');
+  if (!selectedAddr){ el.innerHTML = ''; return; }
+  loadDeviceDetail();
+}
+
+function trunc(s, n){
+  if (!s) return '<span style="color:#5d6875">—</span>';
+  const t = String(s);
+  return `<span class="val" title="${esc(t)}">${esc(t.length > n ? t.slice(0, n) + '…' : t)}</span>`;
+}
+
+async function loadDeviceDetail(){
+  const addr = selectedAddr;
+  const el = $('#devdetail');
+  el.innerHTML = '<div class="empty">Loading device…</div>';
+  try{
+    const d = await get('/api/device?address=' + encodeURIComponent(addr)
+                        + (hours ? `&hours=${hours}` : ''));
+    if (addr !== selectedAddr) return;      // selection changed mid-flight
+    renderDeviceDetail(d);
+  }catch(err){
+    if (addr !== selectedAddr) return;
+    el.innerHTML = `<div class="empty">${esc(addr)}: ${esc(err.message)}</div>`;
+  }
+}
+
+function renderDeviceDetail(d){
+  const el = $('#devdetail');
+  const close = `<button class="closebtn" onclick="toggleDevice(null)">✕ close</button>`;
+  if (!d.available){
+    el.innerHTML = `<div class="devdetail">${close}
+      <h3 class="mono">${esc(d.address)}</h3>
+      <div class="empty">Nothing recorded in this window${d.error ? ' — ' + esc(d.error) : ''}.
+        Widen the time range to reach older observations.</div></div>`;
+    return;
+  }
+  const t = d.totals || {};
+  const name = (d.sensors.find(s => s.last_name) || {}).last_name;
+  const sensorRows = d.sensors.map(s => `<tr>
+      <td><span class="nm">${esc(s.sensor_id)}</span></td>
+      <td>${s.sightings.toLocaleString()}</td>
+      <td>${rel(s.seconds_since/60)}</td>
+      <td>${s.last_rssi ?? '—'}</td>
+      <td>${s.best_rssi ?? '—'}</td>
+      <td>${s.avg_rssi ?? '—'}</td>
+      <td>${s.worst_rssi ?? '—'}</td>
+      <td>${s.last_tx_power ?? '—'}</td>
+      <td>${trunc(s.manufacturer_data, 26)}</td>
+      <td>${trunc(s.service_uuids, 26)}</td>
+      <td>${s.last_name ? esc(s.last_name) : '<span class="unnamed">unnamed</span>'}</td>
+    </tr>`).join('');
+  const recentRows = d.recent.map(r => `<tr>
+      <td>${esc(r.seen_at_iso || '')}</td>
+      <td>${rel(r.seconds_since/60)}</td>
+      <td>${esc(r.sensor_id)}</td>
+      <td>${r.rssi}</td>
+      <td>${r.tx_power ?? '—'}</td>
+      <td>${trunc(r.manufacturer_data, 26)}</td>
+      <td>${trunc(r.service_uuids, 26)}</td>
+      <td>${r.name ? esc(r.name) : '<span class="unnamed">unnamed</span>'}</td>
+    </tr>`).join('');
+  el.innerHTML = `<div class="devdetail">${close}
+    <h3>${name ? esc(name) : '<span class="unnamed">unnamed device</span>'}
+      <span class="mono" style="color:#8b98a5;font-weight:400">· ${esc(d.address)}</span></h3>
+    <div class="devsub">${(t.sightings_in_window ?? 0).toLocaleString()} sightings in this window from
+      ${t.sensors_in_window ?? 0} sensor${(t.sensors_in_window === 1) ? '' : 's'} ·
+      all time ${(t.sightings_all_time ?? 0).toLocaleString()} ·
+      first ${esc(t.first_seen_iso || '—')} · last ${esc(t.last_seen_iso || '—')}</div>
+    <div class="note">Readings are per receiver. RSSI is only comparable within a single sensor —
+      the same stationary device reads differently at each node, so no blended value is shown.</div>
+    <h4>What each sensor recorded</h4>
+    <table><thead><tr><th>Sensor</th><th>Sightings</th><th>Last heard</th><th>Last RSSI</th>
+      <th>Best</th><th>Avg</th><th>Worst</th><th>TX</th><th>Manufacturer data</th>
+      <th>Service UUIDs</th><th>Name seen</th></tr></thead><tbody>${sensorRows}</tbody></table>
+    <h4>Recent observations (last ${d.recent.length})</h4>
+    <table><thead><tr><th>When</th><th>Age</th><th>Sensor</th><th>RSSI</th><th>TX</th>
+      <th>Manufacturer data</th><th>Service UUIDs</th><th>Name</th></tr></thead>
+      <tbody>${recentRows}</tbody></table>
+  </div>`;
 }
 
 function renderEvents(rows){
@@ -696,6 +931,7 @@ async function load(){
     renderStats(s);
     drawChart(t);
     renderDevices(d);
+    if (selectedAddr) loadDeviceDetail();   // keep an open drill-in live
     renderEvents(e);
     const gaps = t.series.filter(p => p.count === 0).length;
     $('#gapnote').textContent =
