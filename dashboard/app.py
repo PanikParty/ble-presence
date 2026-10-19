@@ -67,6 +67,50 @@ def clean_name(addr, name):
 radar.register(app, lambda: db(), lambda a, n: clean_name(a, n))
 
 
+def sensor_verdict(s: dict, data_silence_seconds: int = 180) -> tuple[str, str]:
+    """Derive (verdict, reason) for one registry row.
+
+    Never trust a single field. The bridge's own ``connected`` flag lags a
+    vanished device by minutes (a power-cut device sends no FIN, so the socket
+    looks alive until a write fails), and if the bridge PROCESS dies its last
+    health payload survives forever — claiming connected:true. So the row is
+    judged on four independent facts: the adapter's health, the contact clock
+    (has the process phoned home at all?), discovery state, and the data clock
+    (has anything actually been observed?).
+    """
+    h = s.get("last_health") or {}
+    data_age = s.get("seconds_since_data")
+    if h.get("wedged"):
+        return "WEDGED", "Bluetooth adapter unresponsive; it needs a host-level reset."
+    if h.get("connected") is False:
+        return "OFFLINE", (
+            "Device unreachable. The bridge process is up and still checking in, "
+            "but it has no observations to send."
+        )
+    if s.get("stale"):
+        return "STALLED", (
+            "No check-in from this sensor's process for over 3 minutes — the bridge "
+            "itself may be down. Last health payload is not evidence of current state."
+        )
+    if h.get("discovering") is False:
+        return "STALLED", "Discovery is not running on the adapter."
+    if h.get("stale"):
+        return "QUIET", (
+            "Connected, but no advertisements within the sensor's own stale threshold."
+        )
+    if h.get("connected") is True and data_age is not None and data_age > data_silence_seconds:
+        return "STALLED", (
+            f"Bridge still reports a live link, but nothing has been observed for "
+            f"{int(data_age)}s — the device probably dropped without closing the connection."
+        )
+    if data_age is not None and data_age > 600:
+        # Applies to BlueZ sensors too, which report no "connected" field: a long
+        # silence is worth flagging, but it is not proof of a fault (g9 is a weak
+        # radio that idles for minutes at a time).
+        return "QUIET", f"No observations for {int(data_age)}s."
+    return "HEALTHY", ""
+
+
 @app.get("/api/sensors")
 def api_sensors():
     """Live multi-sensor registry, aggregated from the collector's /sensors.
@@ -86,21 +130,9 @@ def api_sensors():
             data = json.loads(resp.read().decode() or "{}")
         sensors = data.get("sensors") or []
         for s in sensors:
-            h = s.get("last_health") or {}
-            if h.get("wedged"):
-                s["verdict"] = "WEDGED"
-            elif h.get("connected") is False:
-                # The bridge process is alive and phoning home, but its device is
-                # unreachable. That is OFFLINE, not "stalled mid-capture" — and it
-                # is exactly the case where the heartbeat makes last ingest look
-                # fresh while no data arrives.
-                s["verdict"] = "OFFLINE"
-            elif not h.get("discovering"):
-                s["verdict"] = "STALLED"
-            elif h.get("stale"):
-                s["verdict"] = "QUIET"
-            else:
-                s["verdict"] = "HEALTHY"
+            verdict, reason = sensor_verdict(s)
+            s["verdict"] = verdict
+            s["verdict_reason"] = reason
             # Capture rate is the metric that actually separates the nodes —
             # it is what drove the decision to make orin1 primary.
             rate = None
@@ -762,9 +794,7 @@ function renderSensors(data){
       const vc = s.verdict === 'HEALTHY' ? 'ok'
                : ((s.verdict === 'WEDGED' || s.verdict === 'OFFLINE') ? 'bad'
                : (s.verdict === 'STALLED' ? 'warn' : 'info'));
-      const stateTitle = s.verdict === 'OFFLINE'
-        ? 'Device unreachable. The bridge process is up and still checking in, but it has no observations to send.'
-        : '';
+      const stateTitle = s.verdict_reason || '';
       // Last DATA is the observation clock; last check-in is the process clock.
       // Showing only one of them is what let a dead device look 'just now'.
       const dataCell = s.seconds_since_data == null

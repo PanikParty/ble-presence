@@ -159,5 +159,66 @@ class DeviceDrilldown(unittest.TestCase):
         self.assertIn("return head + detail;", html)
 
 
+class SensorVerdict(unittest.TestCase):
+    """The verdict must survive lying health payloads.
+
+    Two concrete failures seen live: a power-cut EP1 whose bridge kept reporting
+    connected:true for ~150 s, and the general case of a bridge process that dies
+    while its last payload still claims everything is fine.
+    """
+
+    def v(self, **row):
+        base = {"sensor_id": "x", "seconds_since_data": 1.0, "stale": False}
+        base.update(row)
+        return dash.sensor_verdict(base)
+
+    def test_healthy_when_everything_agrees(self):
+        verdict, reason = self.v(last_health={"connected": True, "discovering": True, "stale": False})
+        self.assertEqual(verdict, "HEALTHY")
+        self.assertEqual(reason, "")
+
+    def test_offline_when_bridge_reports_device_unreachable(self):
+        verdict, _ = self.v(last_health={"connected": False, "discovering": False, "stale": True})
+        self.assertEqual(verdict, "OFFLINE")
+
+    def test_stalled_when_health_claims_connected_but_data_is_silent(self):
+        verdict, reason = self.v(
+            seconds_since_data=400.0,
+            last_health={"connected": True, "discovering": True, "stale": False},
+        )
+        self.assertEqual(verdict, "STALLED")
+        self.assertIn("nothing has been observed", reason)
+
+    def test_stalled_when_the_process_stops_checking_in_even_if_health_looks_fine(self):
+        verdict, reason = self.v(
+            stale=True,  # contact clock: no POST for >3 min
+            seconds_since_data=400.0,
+            last_health={"connected": True, "discovering": True, "stale": False},
+        )
+        self.assertEqual(verdict, "STALLED")
+        self.assertIn("No check-in", reason)
+
+    def test_wedged_outranks_everything(self):
+        verdict, _ = self.v(last_health={"wedged": True, "connected": False})
+        self.assertEqual(verdict, "WEDGED")
+
+    def test_quiet_is_not_stalled_while_within_the_sensor_threshold(self):
+        verdict, _ = self.v(
+            seconds_since_data=90.0,
+            last_health={"connected": True, "discovering": True, "stale": True},
+        )
+        self.assertEqual(verdict, "QUIET")
+
+    def test_bluez_long_silence_is_quiet_not_stalled(self):
+        # A BlueZ sensor reports no "connected" field; a long gap is flagged but
+        # not called a fault (g9 idles for minutes between catches).
+        verdict, reason = self.v(
+            seconds_since_data=700.0,
+            last_health={"discovering": True, "stale": False},
+        )
+        self.assertEqual(verdict, "QUIET")
+        self.assertIn("No observations", reason)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
