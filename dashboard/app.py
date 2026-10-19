@@ -89,6 +89,12 @@ def api_sensors():
             h = s.get("last_health") or {}
             if h.get("wedged"):
                 s["verdict"] = "WEDGED"
+            elif h.get("connected") is False:
+                # The bridge process is alive and phoning home, but its device is
+                # unreachable. That is OFFLINE, not "stalled mid-capture" — and it
+                # is exactly the case where the heartbeat makes last ingest look
+                # fresh while no data arrives.
+                s["verdict"] = "OFFLINE"
             elif not h.get("discovering"):
                 s["verdict"] = "STALLED"
             elif h.get("stale"):
@@ -131,7 +137,7 @@ def api_health():
     collector registry (which knows every sensor) and fall back to the local
     health file only if the collector cannot be reached.
     """
-    out = {"available": False}
+    out: dict = {"available": False}
     try:
         import urllib.request
 
@@ -142,15 +148,27 @@ def api_health():
             reg = json.loads(resp.read().decode() or "{}")
         sensors = reg.get("sensors") or []
         if sensors:
-            newest = max(sensors, key=lambda s: s.get("last_ingest_at") or 0)
+            # "Newest" must mean newest DATA, not newest phone-home. Every live
+            # sensor posts frequently, so ranking by ingest time is stable — but a
+            # dead EP1 whose bridge still heartbeats would win that race and make
+            # the whole panel report "last sighting just now" from a node that is
+            # hearing nothing at all.
+            newest = max(
+                sensors,
+                key=lambda s: s.get("last_data_at") or s.get("last_ingest_at") or 0,
+            )
+            last_data = newest.get("last_data_at") or newest.get("last_seen_at")
+            data_age = newest.get("seconds_since_data")
+            if data_age is None:
+                data_age = newest.get("seconds_since_ingest")
             out.update({
                 "available": True,
                 "mode": "distributed",
                 "updated_at": newest.get("last_ingest_at"),
                 "updated_at_iso_local": iso(newest.get("last_ingest_at")),
-                "last_sighting_at": newest.get("last_seen_at"),
-                "last_sighting_iso": iso(newest.get("last_seen_at")),
-                "seconds_since_last_sighting": newest.get("seconds_since_ingest"),
+                "last_sighting_at": last_data,
+                "last_sighting_iso": iso(last_data),
+                "seconds_since_last_sighting": data_age,
                 "stale_after_seconds": newest.get("stale_after_seconds"),
                 "adapter": f"{len(sensors)} sensors",
                 "sensor_count": len(sensors),
@@ -163,19 +181,32 @@ def api_health():
                     for s in sensors
                 ],
             })
-            any_stale = [s["sensor_id"] for s in sensors if s.get("stale")]
-            if not any_stale:
+            # A disconnected ESPHome bridge is a fault even when its last batch
+            # is recent, so the panel verdict must consider liveness, not only
+            # data age. "stale" here means the contact clock.
+            offline = [
+                s["sensor_id"]
+                for s in sensors
+                if (s.get("last_health") or {}).get("connected") is False
+            ]
+            not_delivering = [
+                s["sensor_id"]
+                for s in sensors
+                if s.get("stale") or s.get("data_stale")
+            ]
+            problems = list(dict.fromkeys(offline + not_delivering))
+            if not problems:
                 out["verdict"] = "HEALTHY"
                 out["verdict_note"] = (
                     f"All {len(sensors)} sensors reporting; quiet periods are normal."
                 )
-            elif len(any_stale) == len(sensors):
+            elif len(problems) == len(sensors):
                 out["verdict"] = "STALLED"
-                out["verdict_note"] = "No sensor has reported recently."
+                out["verdict_note"] = "No sensor is delivering data."
             else:
                 out["verdict"] = "DEGRADED"
                 out["verdict_note"] = (
-                    f"Stale sensor(s): {', '.join(any_stale)}. "
+                    f"Offline or not delivering data: {', '.join(problems)}. "
                     f"Others are reporting."
                 )
             return JSONResponse(out)
@@ -534,15 +565,16 @@ function renderHealth(h){
   const v = $('#verdict');
   const cls = h.verdict === 'HEALTHY' ? 'ok'
             : (h.verdict === 'WEDGED' ? 'bad'
+            : (h.verdict === 'OFFLINE' ? 'bad'
             : (h.verdict === 'STALLED' ? 'warn'
-            : (h.verdict === 'DEGRADED' ? 'warn' : 'info')));
+            : (h.verdict === 'DEGRADED' ? 'warn' : 'info'))));
   const bits = [];
   if (h.available){
     if (h.mode === 'distributed'){
       // Multi-node: there is no single adapter/uptime to report.
       bits.push(`${h.sensor_count} sensor${h.sensor_count === 1 ? '' : 's'}`);
       if (h.seconds_since_last_sighting != null)
-        bits.push(`last ingest ${rel(h.seconds_since_last_sighting/60)}`);
+        bits.push(`last data ${rel(h.seconds_since_last_sighting/60)}`);
     } else {
       bits.push(`discovering ${h.discovering ? 'yes' : 'no'}`);
       if (h.seconds_since_last_sighting != null)
@@ -573,11 +605,16 @@ function renderSensors(data){
   }
   wrap.innerHTML = `<table><thead><tr>
     <th>Sensor</th><th>Kind</th><th>State</th><th>Capture</th>
-    <th>Sightings</th><th>Rate/min</th><th>Last ingest</th></tr></thead><tbody>`
+    <th>Sightings</th><th>Rate/min</th><th>Last data</th><th>Last post</th></tr></thead><tbody>`
     + rows.map(s => {
       const vc = s.verdict === 'HEALTHY' ? 'ok'
-               : (s.verdict === 'WEDGED' ? 'bad'
+               : ((s.verdict === 'WEDGED' || s.verdict === 'OFFLINE') ? 'bad'
                : (s.verdict === 'STALLED' ? 'warn' : 'info'));
+      // Last DATA is the observation clock; last post is the phone-home clock.
+      // Showing only one of them is what let a dead node look 'just now'.
+      const dataCell = s.seconds_since_data == null
+        ? '<span style="color:#8b98a5">never</span>'
+        : rel(s.seconds_since_data/60);
       return `<tr>
         <td><span class="nm">${esc(s.sensor_id)}</span></td>
         <td class="mono" style="color:#8b98a5">${esc(s.sensor_kind || '—')}</td>
@@ -586,6 +623,7 @@ function renderSensors(data){
         <td>${bars(s.last_health ? s.last_health.seconds_since_last_sighting : null)}</td>
         <td>${(s.total_sightings ?? 0).toLocaleString()}</td>
         <td>${s.sightings_per_min != null ? s.sightings_per_min : '—'}</td>
+        <td>${dataCell}</td>
         <td>${rel(s.seconds_since_ingest/60)}</td>
       </tr>`;
     }).join('') + '</tbody></table>';

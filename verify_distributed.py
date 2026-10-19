@@ -41,10 +41,22 @@ try:
     print(f"\n[2] sensor registry        {len(reg)} sensor(s)")
     for s in reg:
         age = s["seconds_since_ingest"]
-        fresh = age is not None and age < 120 and not s["stale"]
+        data_age = s.get("seconds_since_data")
+        # Contact alone proves nothing: an ESPHome bridge keeps POSTing empty
+        # heartbeat batches while its own device is offline, so ingest age stays
+        # near zero for a node delivering no observations at all. Freshness must
+        # therefore be judged on the DATA clock.
+        contact_ok = age is not None and age < 120 and not s["stale"]
+        if data_age is None:
+            data_ok = False
+            data_note = " (collector reports no data clock — upgrade the collector)"
+        else:
+            data_ok = not s.get("data_stale", True)
+            data_note = ""
+        fresh = contact_ok and data_ok
         print(f"      {'OK  ' if fresh else 'BAD '} {s['sensor_id']:8s} "
               f"kind={s['sensor_kind']:12s} seen={s['total_sightings']:6d} "
-              f"ingest={age}s ago")
+              f"ingest={age}s ago data={data_age}s ago{data_note}")
         if not fresh:
             ok = False
     if not EXPECTED_SENSORS <= {s["sensor_id"] for s in reg}:
