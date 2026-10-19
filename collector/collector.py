@@ -79,6 +79,7 @@ def ensure_schema():
                 first_seen_at REAL NOT NULL,
                 last_seen_at REAL NOT NULL,
                 last_ingest_at REAL,
+                last_data_at REAL,
                 total_sightings INTEGER DEFAULT 0,
                 total_batches INTEGER DEFAULT 0,
                 last_health TEXT DEFAULT '',
@@ -111,6 +112,21 @@ def ensure_schema():
             conn.execute("UPDATE sightings SET received_at=seen_at WHERE received_at IS NULL")
         if "tx_power" not in cols:
             conn.execute("ALTER TABLE sightings ADD COLUMN tx_power INTEGER")
+
+        # sensors.last_data_at: the last POST that actually carried observations.
+        # last_ingest_at advances on EVERY post, including the empty "heartbeat
+        # health" batches an ESPHome bridge sends while its device is unreachable
+        # — so it can never answer "when did this node last deliver data?".
+        # Backfill from sightings, not from last_ingest_at, which carries exactly
+        # the heartbeat pollution this column exists to avoid.
+        sensor_cols = {r[1] for r in conn.execute("PRAGMA table_info(sensors)")}
+        if "last_data_at" not in sensor_cols:
+            conn.execute("ALTER TABLE sensors ADD COLUMN last_data_at REAL")
+            conn.execute(
+                """UPDATE sensors SET last_data_at = (
+                       SELECT MAX(s.seen_at) FROM sightings s
+                       WHERE s.sensor_id = sensors.sensor_id)"""
+            )
         conn.commit()
 
         # 3. Indexes last, now that every referenced column exists.
@@ -222,20 +238,25 @@ def ingest(body: dict, remote_addr: str) -> tuple[int, dict]:
             )
         health = body.get("health") or {}
         health_txt = json.dumps(health)[:2000] if isinstance(health, dict) else ""
+        # Empty batches are liveness pings, not observations. Only a batch that
+        # carries rows may advance last_data_at.
+        data_at = now if rows else None
         conn.execute(
             """INSERT INTO sensors
                (sensor_id, sensor_kind, first_seen_at, last_seen_at,
-                last_ingest_at, total_sightings, total_batches, last_health, remote_addr)
-               VALUES (?,?,?,?,?,?,1,?,?)
+                last_ingest_at, last_data_at, total_sightings, total_batches,
+                last_health, remote_addr)
+               VALUES (?,?,?,?,?,?,?,1,?,?)
                ON CONFLICT(sensor_id) DO UPDATE SET
                  sensor_kind     = excluded.sensor_kind,
                  last_seen_at    = excluded.last_seen_at,
                  last_ingest_at  = excluded.last_ingest_at,
+                 last_data_at    = COALESCE(excluded.last_data_at, sensors.last_data_at),
                  total_sightings = sensors.total_sightings + excluded.total_sightings,
                  total_batches   = sensors.total_batches + 1,
                  last_health     = excluded.last_health,
                  remote_addr     = excluded.remote_addr""",
-            (sensor_id, sensor_kind, now, now, now, len(rows), health_txt, remote_addr),
+            (sensor_id, sensor_kind, now, now, now, data_at, len(rows), health_txt, remote_addr),
         )
         conn.commit()
     finally:
@@ -252,31 +273,46 @@ def ingest(body: dict, remote_addr: str) -> tuple[int, dict]:
     return 200, resp
 
 
-def sensor_registry(stale_after=180) -> list[dict]:
+def sensor_registry(stale_after=180, data_stale_after=900) -> list[dict]:
+    """Per-sensor registry rows.
+
+    Two different clocks are reported, and conflating them is a lie:
+      seconds_since_ingest — seconds since the node last POSTed anything, which
+        includes empty heartbeat batches. Answers "is the bridge process alive?"
+      seconds_since_data — seconds since the node last POSTed a batch that
+        actually carried observations. Answers "is this node delivering data?"
+    A bridge whose device is unreachable keeps posting heartbeats forever, so
+    the first stays near zero while the second grows without bound.
+    """
     conn = connect(write=False)
     try:
         now = time.time()
         out = []
         for r in conn.execute(
             """SELECT sensor_id, sensor_kind, first_seen_at, last_seen_at,
-                      last_ingest_at, total_sightings, total_batches,
+                      last_ingest_at, last_data_at, total_sightings, total_batches,
                       last_health, remote_addr
                FROM sensors ORDER BY sensor_id"""
         ):
             last = r[4] or r[3]
+            last_data = r[5]
             out.append({
                 "sensor_id": r[0],
                 "sensor_kind": r[1],
                 "first_seen_at": r[2],
                 "last_seen_at": r[3],
                 "last_ingest_at": r[4],
+                "last_data_at": last_data,
                 "seconds_since_ingest": round(now - last, 1) if last else None,
+                "seconds_since_data": round(now - last_data, 1) if last_data else None,
                 "stale": (now - last) > stale_after if last else True,
+                "data_stale": (now - last_data) > data_stale_after if last_data else True,
                 "stale_after_seconds": stale_after,
-                "total_sightings": r[5],
-                "total_batches": r[6],
-                "last_health": json.loads(r[7]) if r[7] else None,
-                "remote_addr": r[8],
+                "data_stale_after_seconds": data_stale_after,
+                "total_sightings": r[6],
+                "total_batches": r[7],
+                "last_health": json.loads(r[8]) if r[8] else None,
+                "remote_addr": r[9],
             })
         return out
     finally:
