@@ -219,6 +219,23 @@ class SensorVerdict(unittest.TestCase):
         self.assertEqual(verdict, "QUIET")
         self.assertIn("No observations", reason)
 
+    def test_mid_reconnect_flag_gap_does_not_flap_a_delivering_node(self):
+        # Observed live: one batch reported discovering:false while the bridge was
+        # reconnecting, and a node with data 1.8s old flashed STALLED. Data wins.
+        verdict, _ = self.v(
+            seconds_since_data=1.8,
+            last_health={"connected": True, "discovering": False, "stale": True},
+        )
+        self.assertEqual(verdict, "HEALTHY")
+
+    def test_discovery_off_with_no_data_is_still_stalled(self):
+        verdict, reason = self.v(
+            seconds_since_data=400.0,
+            last_health={"connected": True, "discovering": False, "stale": False},
+        )
+        self.assertEqual(verdict, "STALLED")
+        self.assertIn("Discovery", reason)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

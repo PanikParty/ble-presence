@@ -11,7 +11,7 @@ The USB-connected Everything Presence One has been converted into a Wi-Fi BLE de
 
 | Item | Value |
 |---|---|
-| Sensor ID | `ep1-20f218` |
+| Sensor ID | `ep1-office` (renamed from `ep1-20f218` on 2026-10-18) |
 | ESPHome hostname | `everything-presence-one-20f218.local` |
 | Observed DHCP address | `192.168.2.121` — rediscover if it changes |
 | Wi-Fi MAC | `A8:42:E3:20:F2:18` |
@@ -28,13 +28,24 @@ Two EP1s now feed the collector through independent bridge processes:
 
 | Sensor ID | Wi-Fi MAC | ESPHome hostname | Observed DHCP IP | Bridge unit |
 |---|---|---|---|---|
-| `ep1-20f218` | `A8:42:E3:20:F2:18` | `everything-presence-one-20f218.local` | `192.168.2.121` | `ble-esphome-ep1.service` |
+| `ep1-office` (was `ep1-20f218`) | `A8:42:E3:20:F2:18` | `everything-presence-one-20f218.local` | `192.168.2.121` | `ble-esphome-ep1.service` |
 | `ep1-d7231c` | `E0:5A:1B:D7:23:1C` | `everything-presence-one-d7231c.local` | `192.168.2.188` | `ble-esphome@d7231c.service` |
 
 Use hostnames rather than assuming these DHCP addresses are permanent. The second
 unit uses the reusable template and its own `/etc/ble-presence/d7231c.env`; no
-shared bridge-code change was needed. Keep each sensor ID stable when relocating
-its physical unit. USB supplies power; data travels over Wi-Fi.
+shared bridge-code change was needed. USB supplies power; data travels over Wi-Fi.
+
+**Identity vs location.** A sensor ID names the *unit* until the unit is given a
+permanent room, at which point renaming it makes per-room analysis possible. The
+rename is a one-line change to the bridge's `--sensor-id` (or `BLE_SENSOR_ID`),
+then a restart; observations recorded before the change stay attributed to the old
+id in `sightings`, so history is split rather than rewritten. After a rename,
+delete the orphaned `sensors` row — the collector registry is contact-based, so a
+stale entry would otherwise be reported as a node that stopped checking in.
+
+This unit was renamed to `ep1-office` on 2026-10-18 when it was permanently
+placed on top of the Framework Desktop; 564,719 historical observations remain
+attributed to `ep1-20f218`.
 
 The second unit's original app0 and partition table matched the first unit's
 pre-conversion baseline byte-for-byte. Its own full flash was privately backed up

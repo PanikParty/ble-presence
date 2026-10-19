@@ -62,6 +62,18 @@ costs nothing and occasionally sees a device the others miss). The collector
 stays on g9, because g9's radio is adequate and the collector does no scanning;
 its disk and network are the best available.
 
+> **Retired 2026-10-18 — orin1 sensor disabled.** orin1 sat on top of the
+> Framework Desktop (same room, ~40 cm apart), which made it directly comparable
+> to a known-good receiver. Measured over a common 15-minute window it heard 4
+> devices against framework's 39 (10%), shared a level deficit of ~9.5 dB, and
+> contributed **zero** devices framework could not hear. It also missed 9 devices
+> framework heard at −62…−75 dBm, which rules out antenna offset and points at
+> the IMC/Realtek USB radio dropping whole advertisement classes. `ble-sensor`
+> on orin1 is now `disabled`/`inactive`; 47,917 historical observations remain
+> attributed to `orin1`. Its registry row was deleted so the dashboard does not
+> report a retired node as stalled. Re-enable with
+> `systemctl enable --now ble-sensor.service` if a replacement adapter is fitted.
+
 ## Topology
 
 ```
