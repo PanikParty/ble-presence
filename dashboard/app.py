@@ -55,6 +55,16 @@ def iso(ts):
         return None
 
 
+def since_for(hours: int) -> float:
+    """Start timestamp for a window; ``hours=0`` means "all time".
+
+    The All button used to send no hours at all, so every endpoint fell back to
+    its 24h default and the button silently showed a day. A window of 0 must mean
+    0 — the oldest epoch — not "use the default".
+    """
+    return 0.0 if hours == 0 else time.time() - hours * 3600
+
+
 def clean_name(addr, name):
     """Daemon stores unnamed devices as the address with dashes; treat as unnamed."""
     if not name:
@@ -284,9 +294,9 @@ def api_health():
 
 
 @app.get("/api/summary")
-def api_summary(hours: int = Query(24, ge=1, le=24 * 90)):
+def api_summary(hours: int = Query(24, ge=0, le=24 * 90)):
     """Headline counts for the selected window."""
-    since = time.time() - hours * 3600
+    since = since_for(hours)
     c = db()
     try:
         q = lambda s, *a: c.execute(s, a).fetchone()[0]
@@ -300,7 +310,9 @@ def api_summary(hours: int = Query(24, ge=1, le=24 * 90)):
                     "select count(distinct address) from sightings where seen_at >= ?", since
                 ),
                 "arrivals": q(
-                    "select count(*) from events where occurred_at >= ? and event_type='arrived'",
+                    # The writer stores 'appeared' (see the last distributed events
+                    # on 2026-10-03); 'arrived' never existed, so this read 0 forever.
+                    "select count(*) from events where occurred_at >= ? and event_type IN ('appeared','arrived')",
                     since,
                 ),
                 "departures": q(
@@ -318,9 +330,9 @@ def api_summary(hours: int = Query(24, ge=1, le=24 * 90)):
 
 
 @app.get("/api/devices")
-def api_devices(hours: int = Query(24, ge=1, le=24 * 90), limit: int = Query(200, ge=1, le=2000)):
+def api_devices(hours: int = Query(24, ge=0, le=24 * 90), limit: int = Query(200, ge=1, le=2000)):
     """Per-device rollup in the window. Latest sighting gives rssi + name."""
-    since = time.time() - hours * 3600
+    since = since_for(hours)
     c = db()
     try:
         rows = c.execute(
@@ -368,7 +380,7 @@ def api_devices(hours: int = Query(24, ge=1, le=24 * 90), limit: int = Query(200
 @app.get("/api/device")
 def api_device(
     address: str = Query(..., min_length=1, max_length=64),
-    hours: int = Query(24, ge=1, le=24 * 90),
+    hours: int = Query(24, ge=0, le=24 * 90),
     limit: int = Query(25, ge=1, le=200),
 ):
     """Drill-in for one device: what EACH receiver recorded, plus the raw rows.
@@ -380,7 +392,7 @@ def api_device(
     latest raw values are therefore reported per sensor, never merged.
     """
     addr = address.strip().upper()
-    since = time.time() - hours * 3600
+    since = since_for(hours)
     c = db()
     try:
         per = c.execute(
@@ -489,9 +501,72 @@ def api_device(
         c.close()
 
 
+_COVERAGE_CACHE: dict[int, tuple[float, dict]] = {}
+_COVERAGE_TTL_SECONDS = 30.0
+
+
+@app.get("/api/sensor-coverage")
+def api_sensor_coverage(hours: int = Query(24, ge=0, le=24 * 90)):
+    """Per-sensor device counts, and how many of those no other receiver hears.
+
+    "Unique" is the number that says whether a receiver earns its place: a node
+    with a meaningful share of unique devices adds coverage, one with zero is
+    redundant where it sits. Counts are computed from per-sensor device SETS over
+    the selected window, so receivers are never blended into one population.
+
+    Cached briefly per window: a 7d scan takes ~2 s, and the page refreshes every
+    60 s from potentially several viewers.
+    """
+    now = time.time()
+    cached = _COVERAGE_CACHE.get(hours)
+    if cached and now - cached[0] < _COVERAGE_TTL_SECONDS:
+        return JSONResponse(cached[1])
+
+    since = since_for(hours)
+    c = db()
+    try:
+        rows = c.execute(
+            """WITH per AS (
+                   SELECT address, sensor_id, COUNT(*) AS n
+                   FROM sightings WHERE seen_at >= ?
+                   GROUP BY address, sensor_id
+               ), tot AS (
+                   SELECT address, COUNT(*) AS receivers FROM per GROUP BY address
+               )
+               SELECT p.sensor_id,
+                      COUNT(*) AS devices,
+                      SUM(CASE WHEN t.receivers = 1 THEN 1 ELSE 0 END) AS unique_devices
+               FROM per p JOIN tot t USING (address)
+               GROUP BY p.sensor_id""",
+            (since,),
+        ).fetchall()
+        devices_total = c.execute(
+            "select count(distinct address) from sightings where seen_at >= ?", (since,)
+        ).fetchone()[0]
+    finally:
+        c.close()
+
+    payload = {
+        "available": True,
+        "window_hours": hours,
+        "devices_total": devices_total,
+        "sensors": {
+            r["sensor_id"]: {
+                "devices": r["devices"],
+                "unique_devices": r["unique_devices"],
+            }
+            for r in rows
+        },
+    }
+    if len(_COVERAGE_CACHE) > 8:
+        _COVERAGE_CACHE.clear()
+    _COVERAGE_CACHE[hours] = (now, payload)
+    return JSONResponse(payload)
+
+
 @app.get("/api/events")
-def api_events(hours: int = Query(24, ge=1, le=24 * 90), limit: int = Query(300, ge=1, le=2000)):
-    since = time.time() - hours * 3600
+def api_events(hours: int = Query(24, ge=0, le=24 * 90), limit: int = Query(300, ge=1, le=2000)):
+    since = since_for(hours)
     c = db()
     try:
         rows = c.execute(
@@ -517,15 +592,19 @@ def api_events(hours: int = Query(24, ge=1, le=24 * 90), limit: int = Query(300,
 
 
 @app.get("/api/timeline")
-def api_timeline(hours: int = Query(24, ge=1, le=24 * 90), buckets: int = Query(48, ge=6, le=200)):
+def api_timeline(hours: int = Query(24, ge=0, le=24 * 90), buckets: int = Query(48, ge=6, le=200)):
     """Sightings per bucket, plus buckets with NO data reported as null so the
     chart shows honest gaps instead of a misleading continuous line."""
     now = time.time()
-    start = now - hours * 3600
-    width = (now - start) / buckets
-
     c = db()
     try:
+        if hours == 0:
+            # "All": bucket from the oldest observation rather than from now.
+            oldest = c.execute("select min(seen_at) from sightings").fetchone()[0]
+            start = float(oldest) if oldest else now - 3600
+        else:
+            start = now - hours * 3600
+        width = max(1.0, (now - start) / buckets)
         rows = c.execute(
             "select seen_at from sightings where seen_at >= ? order by seen_at", (start,)
         ).fetchall()
@@ -778,10 +857,13 @@ function renderHealth(h){
     <span class="vnote" style="margin-left:auto">${esc(bits.join(' · '))}</span>`;
 }
 
-function renderSensors(data){
+function renderSensors(data, cov){
   const wrap = $('#sensorwrap');
   const rows = (data && data.sensors) || [];
-  $('#sensorcount').textContent = `· ${rows.length} reporting`;
+  const windowLabel = cov && typeof cov.window_hours === 'number'
+    ? (cov.window_hours === 0 ? 'all time' : `${cov.window_hours}h`) : null;
+  $('#sensorcount').textContent = `· ${rows.length} reporting`
+    + (windowLabel ? ` · ${(cov.devices_total ?? 0).toLocaleString()} devices in ${windowLabel}` : '');
   if (!data || !data.available){
     wrap.innerHTML = `<div class="empty">Collector unreachable${
       data && data.error ? ' — ' + esc(data.error) : ''}.</div>`;
@@ -793,7 +875,9 @@ function renderSensors(data){
   }
   wrap.innerHTML = `<table><thead><tr>
     <th>Sensor</th><th>Kind</th><th>State</th><th>Capture</th>
-    <th>Sightings</th><th>Rate/min</th>
+    <th>Sightings</th>
+    <th title="Devices this sensor hears and NO other receiver hears, in the selected window. A high share means it adds coverage; zero means it is redundant where it sits.">Unique</th>
+    <th>Rate/min</th>
     <th title="When this sensor last delivered OBSERVATIONS to the collector.">Last data</th>
     <th title="When the sensor's own process last checked in. An ESPHome bridge checks in every 60 s even while its device is unreachable, so this stays fresh when Last data does not.">Last check-in</th></tr></thead><tbody>`
     + rows.map(s => {
@@ -806,6 +890,14 @@ function renderSensors(data){
       const dataCell = s.seconds_since_data == null
         ? '<span style="color:#8b98a5">never</span>'
         : rel(s.seconds_since_data/60);
+      const c = (cov && cov.sensors && cov.sensors[s.sensor_id]) || null;
+      const uniqueCell = c
+        ? `<span class="nm">${c.unique_devices.toLocaleString()}</span>`
+          + ` <span style="color:#5d6875">of ${c.devices.toLocaleString()}</span>`
+        : '<span style="color:#5d6875">—</span>';
+      const uniqueTitle = c
+        ? `${c.unique_devices} of ${c.devices} devices heard by this sensor alone in this window`
+        : 'coverage not available';
       return `<tr>
         <td><span class="nm">${esc(s.sensor_id)}</span></td>
         <td class="mono" style="color:#8b98a5">${esc(s.sensor_kind || '—')}</td>
@@ -813,6 +905,7 @@ function renderSensors(data){
             ${esc(s.verdict || '—')}</td>
         <td>${bars(s.last_health ? s.last_health.seconds_since_last_sighting : null)}</td>
         <td>${(s.total_sightings ?? 0).toLocaleString()}</td>
+        <td title="${esc(uniqueTitle)}">${uniqueCell}</td>
         <td>${s.sightings_per_min != null ? s.sightings_per_min : '—'}</td>
         <td>${dataCell}</td>
         <td>${rel(s.seconds_since_ingest/60)}</td>
@@ -1042,7 +1135,7 @@ function renderEvents(rows){
     <th>When</th><th>Event</th><th>Device</th><th class="mono">Address</th></tr></thead><tbody>`
     + rows.map(e => {
       const t = e.event_type || '';
-      const cls = t === 'arrived' ? 'arr' : (t === 'disappeared' ? 'dep' : 'other');
+      const cls = (t === 'arrived' || t === 'appeared') ? 'arr' : (t === 'disappeared' ? 'dep' : 'other');
       return `<tr>
         <td>${esc(e.occurred_at_iso || '')}</td>
         <td><span class="pill ${cls}">${esc(t)}</span></td>
@@ -1054,18 +1147,20 @@ function renderEvents(rows){
 
 async function load(){
   $('#upd').textContent = 'refreshing…';
-  const q = hours ? `?hours=${hours}` : '';
+  // Always send the window: 0 means all time, and the endpoints honour it.
+  const q = `?hours=${hours}`;
   try{
-    const [h, sn, s, d, e, t] = await Promise.all([
+    const [h, sn, cov, s, d, e, t] = await Promise.all([
       get('/api/health'),
       get('/api/sensors'),
+      get('/api/sensor-coverage' + q).catch(() => ({sensors: {}})),
       get('/api/summary' + q),
       get('/api/devices' + q),
       get('/api/events' + q),
       get('/api/timeline' + q),
     ]);
     renderHealth(h);
-    renderSensors(sn);
+    renderSensors(sn, cov);
     renderStats(s);
     drawChart(t);
     renderDevices(d);
