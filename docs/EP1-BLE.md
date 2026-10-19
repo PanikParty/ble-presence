@@ -52,9 +52,13 @@ Current EP1 identities (2026-10-18):
 | Sensor ID | Unit (Bluetooth MAC suffix) | Where |
 |---|---|---|
 | `ep1-office` | `20f218` | office, on the Framework Desktop |
-| `ep1-d7231c` | `d7231c` | house (unchanged) |
-| `ep1-2076e0` | `2076e0` | house (unchanged) |
-| `ep1-garage` | `d72434` | garage — renamed from `ep1-d72434` the same day |
+| `ep1-livingroom` | `2076e0` | living room — was `ep1-2076e0` |
+| `ep1-laundryroom` | `d7231c` | laundry room — was `ep1-d7231c` |
+| `ep1-garage` | `d72434` | garage — was `ep1-d72434` |
+
+Every EP1 now carries a place name. The unit id (MAC suffix) stays in the table so
+a device can always be traced back to its hardware regardless of what the room is
+called later.
 
 Renaming leaves history under the old id and creates a fresh registry row; delete
 the orphaned `sensors` row for the old id so a retired name is not reported as a
