@@ -519,6 +519,7 @@ PAGE = r"""<!DOCTYPE html>
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--tx);
        font:14px/1.5 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif}
+  html{scroll-padding-top:104px}   /* keep sticky header off scrolled-to rows */
   header{position:sticky;top:0;z-index:5;background:rgba(13,17,23,.95);
          backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:14px 20px}
   h1{margin:0;font-size:17px;font-weight:650;letter-spacing:.2px}
@@ -571,9 +572,9 @@ PAGE = r"""<!DOCTYPE html>
   tr.rowlink{cursor:pointer}
   tr.rowlink:focus{outline:2px solid var(--accent);outline-offset:-2px}
   tbody tr.sel{background:#1b2430;box-shadow:inset 3px 0 0 var(--accent)}
-  .devdetail{margin-top:16px;border-top:1px solid var(--line);padding-top:14px}
+  .devdetail{margin:0;padding:4px 2px 14px}
   .devdetail h3{margin:0 0 4px;font-size:13px}
-  .devdetail h4{margin:16px 0 6px;font-size:11px;text-transform:uppercase;
+  .devdetail h4{margin:14px 0 6px;font-size:11px;text-transform:uppercase;
                 letter-spacing:.6px;color:var(--dim)}
   .devsub{color:var(--dim);font-size:12px;margin-bottom:10px}
   .note{color:var(--dim);font-size:12px;margin:8px 0 4px;line-height:1.45}
@@ -581,6 +582,12 @@ PAGE = r"""<!DOCTYPE html>
   .closebtn{float:right;background:transparent;border:1px solid var(--line);color:var(--dim);
             border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer}
   .closebtn:hover{color:#e6edf5;border-color:#3a4658}
+  /* The drill-in expands as a row directly under the clicked device, so it is
+     visible where the click happened instead of at the bottom of a 200-row table. */
+  tr.detailrow>td{background:#131a22;border-bottom:1px solid var(--line);padding:10px 12px 14px}
+  .caret{display:inline-block;width:11px;color:var(--dim);font-size:10px;
+         transition:transform .12s ease;transform-origin:50% 50%}
+  .caret.open{transform:rotate(90deg);color:var(--accent)}
   .warnbox{background:#3a2d10;border:1px solid #7d5f16;color:#e8d19a;
            padding:11px 14px;border-radius:9px;margin-bottom:18px;font-size:13px}
   .foot{color:var(--dim);font-size:12px;text-align:center;padding:10px 0 26px}
@@ -630,7 +637,6 @@ PAGE = r"""<!DOCTYPE html>
   <div class="card">
     <h2>Devices <span id="devcount" style="text-transform:none;letter-spacing:0"></span></h2>
     <div id="devwrap"><div class="empty">Loading…</div></div>
-    <div id="devdetail"></div>
   </div>
 
   <div class="card">
@@ -779,27 +785,42 @@ function renderStats(s){
 }
 
 let selectedAddr = null;
+let lastDevices = [];
 
 function renderDevices(rows){
+  lastDevices = rows || [];
   $('#devcount').textContent = `· ${rows.length} in window`;
   if (!rows.length){
     $('#devwrap').innerHTML = '<div class="empty">No sightings in this window.</div>';
     return;
   }
-  $('#devwrap').innerHTML = `<table><thead><tr>
-    <th>Device</th><th>Address</th><th>Signal</th><th>Best</th><th>Avg</th>
-    <th>Sightings</th><th>Last seen</th></tr></thead><tbody>`
-    + rows.map(d => `<tr class="rowlink${d.address === selectedAddr ? ' sel' : ''}"
+  const body = rows.map(d => {
+    const isSel = d.address === selectedAddr;
+    const head = `<tr class="rowlink${isSel ? ' sel' : ''}"
         data-addr="${esc(d.address)}" tabindex="0" role="button"
-        title="Click to see what each sensor recorded">
-      <td>${d.name ? `<span class="nm">${esc(d.name)}</span>` : '<span class="unnamed">unnamed</span>'}</td>
+        aria-expanded="${isSel}" title="Click to see what each sensor recorded">
+      <td><span class="caret${isSel ? ' open' : ''}">▸</span>
+        ${d.name ? `<span class="nm">${esc(d.name)}</span>` : '<span class="unnamed">unnamed</span>'}</td>
       <td class="mono" style="color:#8b98a5">${esc(d.address)}</td>
       <td>${bars(d.best_rssi)}</td>
       <td>${d.best_rssi ?? '—'}</td>
       <td>${d.avg_rssi ?? '—'}</td>
       <td>${d.sightings.toLocaleString()}</td>
       <td>${rel(d.minutes_since)}</td>
-    </tr>`).join('') + '</tbody></table>';
+    </tr>`;
+    // Expanded detail sits directly beneath its own row. Appending it after the
+    // whole table (the first attempt) put it thousands of pixels below the fold,
+    // which reads as "nothing happens" when the row is clicked.
+    const detail = isSel
+      ? `<tr class="detailrow"><td colspan="7"><div id="devdetail">
+           <div class="empty">Loading device…</div></div></td></tr>`
+      : '';
+    return head + detail;
+  }).join('');
+
+  $('#devwrap').innerHTML = `<table><thead><tr>
+    <th>Device</th><th>Address</th><th>Signal</th><th>Best</th><th>Avg</th>
+    <th>Sightings</th><th>Last seen</th></tr></thead><tbody>${body}</tbody></table>`;
 
   document.querySelectorAll('#devwrap tbody tr.rowlink').forEach(tr => {
     const open = () => toggleDevice(tr.dataset.addr);
@@ -812,11 +833,8 @@ function renderDevices(rows){
 
 function toggleDevice(addr){
   selectedAddr = (selectedAddr === addr) ? null : addr;
-  document.querySelectorAll('#devwrap tbody tr').forEach(tr =>
-    tr.classList.toggle('sel', tr.dataset.addr === selectedAddr));
-  const el = $('#devdetail');
-  if (!selectedAddr){ el.innerHTML = ''; return; }
-  loadDeviceDetail();
+  renderDevices(lastDevices);
+  if (selectedAddr) loadDeviceDetail(true);
 }
 
 function trunc(s, n){
@@ -825,15 +843,24 @@ function trunc(s, n){
   return `<span class="val" title="${esc(t)}">${esc(t.length > n ? t.slice(0, n) + '…' : t)}</span>`;
 }
 
-async function loadDeviceDetail(){
+async function loadDeviceDetail(scrollTo){
   const addr = selectedAddr;
-  const el = $('#devdetail');
+  const el = document.querySelector('#devdetail');
+  if (!el) return;                          // row closed or table re-rendered
   el.innerHTML = '<div class="empty">Loading device…</div>';
   try{
     const d = await get('/api/device?address=' + encodeURIComponent(addr)
                         + (hours ? `&hours=${hours}` : ''));
     if (addr !== selectedAddr) return;      // selection changed mid-flight
     renderDeviceDetail(d);
+    // Only on an explicit click — the 60 s refresh must not move the page.
+    // Scroll the clicked ROW into view (not the panel) so the row and the detail
+    // beneath it are both visible; html{scroll-padding-top} keeps the sticky
+    // header from covering it.
+    if (scrollTo) {
+      const row = document.querySelector('#devwrap tbody tr.sel');
+      if (row) row.scrollIntoView({block:'start'});
+    }
   }catch(err){
     if (addr !== selectedAddr) return;
     el.innerHTML = `<div class="empty">${esc(addr)}: ${esc(err.message)}</div>`;
