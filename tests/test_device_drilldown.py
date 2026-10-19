@@ -146,5 +146,18 @@ class DeviceDrilldown(unittest.TestCase):
         self.assertIn("return head + detail;", html)
 
 
+    def test_device_table_headers_are_sortable(self):
+        """Every Devices column must ship as a keyboard-operable sort control."""
+        html = self.client.get("/").text
+        self.assertIn("function sortedDevices(", html)
+        self.assertIn("function applySort(", html)
+        self.assertIn("aria-sort", html)
+        self.assertIn('data-sort="${c.id}"', html)  # headers are rendered from DEVICE_COLS
+        for col in ("device", "address", "signal", "best", "avg", "sightings", "last"):
+            self.assertIn(f"id:'{col}'", html, f"missing sortable column: {col}")
+        # the drill-in has to survive a re-sort, i.e. be emitted inside the row map
+        self.assertIn("return head + detail;", html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

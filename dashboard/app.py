@@ -558,6 +558,12 @@ PAGE = r"""<!DOCTYPE html>
   td{padding:7px 9px;border-bottom:1px solid #1e252e;font-variant-numeric:tabular-nums}
   tr:last-child td{border-bottom:0}
   tbody tr:hover{background:var(--panel2)}
+  th.sortable{cursor:pointer;user-select:none;white-space:nowrap}
+  th.sortable:hover{color:var(--tx)}
+  th.sortable:focus{outline:2px solid var(--accent);outline-offset:-2px}
+  th.sortable .arrow{opacity:.35;font-size:10px;margin-left:3px}
+  th.sortable .arrow.on{opacity:1;color:var(--accent)}
+  th.sorted{color:var(--tx)}
   .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
   .nm{font-weight:600}
   .unnamed{color:var(--dim);font-style:italic;font-weight:400}
@@ -787,6 +793,64 @@ function renderStats(s){
 let selectedAddr = null;
 let lastDevices = [];
 
+// Sortable columns. Each id is a stable state key (Signal and Best both read
+// best_rssi but stay separately selectable); `get` pulls the value out of an
+// /api/devices row. Text sorts A→Z first, numbers strongest/newest first, which
+// is what someone means by "sort by signal" or "by last seen".
+const DEVICE_COLS = [
+  {id:'device',    label:'Device',    type:'text', firstDir:'asc',  get:d => d.name || ''},
+  {id:'address',   label:'Address',   type:'text', firstDir:'asc',  get:d => d.address},
+  {id:'signal',    label:'Signal',    type:'num',  firstDir:'desc', get:d => d.best_rssi},
+  {id:'best',      label:'Best',      type:'num',  firstDir:'desc', get:d => d.best_rssi},
+  {id:'avg',       label:'Avg',       type:'num',  firstDir:'desc', get:d => d.avg_rssi},
+  {id:'sightings', label:'Sightings', type:'num',  firstDir:'desc', get:d => d.sightings},
+  {id:'last',      label:'Last seen', type:'num',  firstDir:'desc', get:d => d.last_seen_ts},
+];
+let sortId = 'last';
+let sortDir = 'desc';
+
+function sortedDevices(rows){
+  const col = DEVICE_COLS.find(c => c.id === sortId) || DEVICE_COLS[6];
+  const dir = sortDir === 'asc' ? 1 : -1;
+  return rows.slice().sort((a, b) => {
+    const x = col.get(a), y = col.get(b);
+    const xm = (x === null || x === undefined || x === '');
+    const ym = (y === null || y === undefined || y === '');
+    if (xm || ym) return (xm && ym) ? 0 : (xm ? 1 : -1);  // blanks last either way
+    if (col.type === 'text'){
+      // Strip leading punctuation so "[TV]Samsung tv" sorts under T, not before A,
+      // then fall back to a locale-aware compare for the rest.
+      const k = v => String(v).toLowerCase().replace(/^[^a-z0-9]+/, '');
+      const r = k(x).localeCompare(k(y)) || String(x).toLowerCase().localeCompare(String(y).toLowerCase());
+      if (r) return r * dir;
+    } else {
+      if (x < y) return -1 * dir;
+      if (x > y) return 1 * dir;
+    }
+    return a.address < b.address ? -1 : (a.address > b.address ? 1 : 0);  // stable
+  });
+}
+
+function deviceHead(){
+  return `<tr>${DEVICE_COLS.map(c => {
+    const on = c.id === sortId;
+    const arrow = on ? (sortDir === 'asc' ? '▲' : '▼') : '↕';
+    const aria = on ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none';
+    return `<th class="sortable${on ? ' sorted' : ''}" data-sort="${c.id}"
+        role="columnheader" aria-sort="${aria}" tabindex="0"
+        title="Sort by ${esc(c.label)}">${esc(c.label)}<span class="arrow${on ? ' on' : ''}">${arrow}</span></th>`;
+  }).join('')}</tr>`;
+}
+
+function applySort(id){
+  const col = DEVICE_COLS.find(c => c.id === id);
+  if (!col) return;
+  if (sortId === id) sortDir = (sortDir === 'asc') ? 'desc' : 'asc';
+  else { sortId = id; sortDir = col.firstDir; }
+  renderDevices(lastDevices);
+  if (selectedAddr) loadDeviceDetail(false);   // keep an open drill-in attached
+}
+
 function renderDevices(rows){
   lastDevices = rows || [];
   $('#devcount').textContent = `· ${rows.length} in window`;
@@ -794,7 +858,7 @@ function renderDevices(rows){
     $('#devwrap').innerHTML = '<div class="empty">No sightings in this window.</div>';
     return;
   }
-  const body = rows.map(d => {
+  const body = sortedDevices(rows).map(d => {
     const isSel = d.address === selectedAddr;
     const head = `<tr class="rowlink${isSel ? ' sel' : ''}"
         data-addr="${esc(d.address)}" tabindex="0" role="button"
@@ -818,9 +882,15 @@ function renderDevices(rows){
     return head + detail;
   }).join('');
 
-  $('#devwrap').innerHTML = `<table><thead><tr>
-    <th>Device</th><th>Address</th><th>Signal</th><th>Best</th><th>Avg</th>
-    <th>Sightings</th><th>Last seen</th></tr></thead><tbody>${body}</tbody></table>`;
+  $('#devwrap').innerHTML = `<table><thead>${deviceHead()}</thead><tbody>${body}</tbody></table>`;
+
+  document.querySelectorAll('#devwrap th.sortable').forEach(th => {
+    const go = () => applySort(th.dataset.sort);
+    th.onclick = go;
+    th.onkeydown = ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); }
+    };
+  });
 
   document.querySelectorAll('#devwrap tbody tr.rowlink').forEach(tr => {
     const open = () => toggleDevice(tr.dataset.addr);
