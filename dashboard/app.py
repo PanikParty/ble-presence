@@ -755,20 +755,25 @@ function renderSensors(data){
   }
   wrap.innerHTML = `<table><thead><tr>
     <th>Sensor</th><th>Kind</th><th>State</th><th>Capture</th>
-    <th>Sightings</th><th>Rate/min</th><th>Last data</th><th>Last post</th></tr></thead><tbody>`
+    <th>Sightings</th><th>Rate/min</th>
+    <th title="When this sensor last delivered OBSERVATIONS to the collector.">Last data</th>
+    <th title="When the sensor's own process last checked in. An ESPHome bridge checks in every 60 s even while its device is unreachable, so this stays fresh when Last data does not.">Last check-in</th></tr></thead><tbody>`
     + rows.map(s => {
       const vc = s.verdict === 'HEALTHY' ? 'ok'
                : ((s.verdict === 'WEDGED' || s.verdict === 'OFFLINE') ? 'bad'
                : (s.verdict === 'STALLED' ? 'warn' : 'info'));
-      // Last DATA is the observation clock; last post is the phone-home clock.
-      // Showing only one of them is what let a dead node look 'just now'.
+      const stateTitle = s.verdict === 'OFFLINE'
+        ? 'Device unreachable. The bridge process is up and still checking in, but it has no observations to send.'
+        : '';
+      // Last DATA is the observation clock; last check-in is the process clock.
+      // Showing only one of them is what let a dead device look 'just now'.
       const dataCell = s.seconds_since_data == null
         ? '<span style="color:#8b98a5">never</span>'
         : rel(s.seconds_since_data/60);
       return `<tr>
         <td><span class="nm">${esc(s.sensor_id)}</span></td>
         <td class="mono" style="color:#8b98a5">${esc(s.sensor_kind || '—')}</td>
-        <td><span class="dot ${vc}" style="display:inline-block;vertical-align:middle"></span>
+        <td title="${stateTitle}"><span class="dot ${vc}" style="display:inline-block;vertical-align:middle"></span>
             ${esc(s.verdict || '—')}</td>
         <td>${bars(s.last_health ? s.last_health.seconds_since_last_sighting : null)}</td>
         <td>${(s.total_sightings ?? 0).toLocaleString()}</td>
