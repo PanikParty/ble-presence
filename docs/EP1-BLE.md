@@ -55,10 +55,42 @@ Current EP1 identities (2026-10-18):
 | `ep1-livingroom` | `2076e0` | living room — was `ep1-2076e0` |
 | `ep1-laundryroom` | `d7231c` | laundry room — was `ep1-d7231c` |
 | `ep1-garage` | `d72434` | garage — was `ep1-d72434` |
+| `ep1-shed` | `d72734` | shed, mounted on G9 — converted from stock firmware |
 
 Every EP1 now carries a place name. The unit id (MAC suffix) stays in the table so
 a device can always be traced back to its hardware regardless of what the room is
 called later.
+
+### Converting a stock unit (worked example: d72734, 2026-10-19)
+
+A unit still on the factory image is useless to us: it reports
+`bluetooth_proxy_feature_flags: 0` and the bridge refuses it with
+`no BLE proxy support`. Ordered procedure, all of which was needed:
+
+1. **Wi-Fi first, on the device's own portal** — phone joins the open AP
+   `everything-presence-one-<suffix>`, browses `http://192.168.4.1`, picks
+   `whitebox2.4Ghz`, types the password on that page. Never handle the Wi-Fi
+   password in chat; the device's scan shows the SSID, so provisioning works
+   wherever it is installed.
+2. **Back up the full 4 MB flash** before writing anything. A second read
+   differs only inside NVS (`0x9000–0xE000`) — the device rewrites Wi-Fi
+   preferences between boots — so compare bootloader/partition/OTA/application
+   regions separately rather than expecting whole-image equality.
+3. **Verify the partition layout matches the tested baseline**: `nvs 0x9000`,
+   `otadata 0xe000`, `app0 0x10000 size 0x1c0000`, `app1 0x1d0000`, `eeprom`,
+   `spiffs`.
+4. **Write app0 only** with the vendor BLE OTA application
+   (`everything-presence-one-ble-esp32/everything-presence-one-esp32.ota.bin`,
+   1,377,744 bytes, sha256 `7803e911…`). Bootloader, partition table, NVS and
+   EEPROM are untouched, so the unit keeps its Wi-Fi credentials and IP.
+5. **Verify**: esptool reports "Hash of data verified", then the API must read
+   `2026.9.0`, `project 1.2.17`, `bluetooth_proxy_feature_flags: 255`, and the
+   occupancy sensors must still report (occupancy/PIR/mmWave/temperature/
+   humidity/illuminance). Re-enable the bridge and expect raw observations
+   within seconds.
+
+This unit's original stock flash: `/root/ep1-flash-backups/d72734-stock-esphome-2023.10.6.bin`
+(4,194,304 bytes, sha256 `c3540d9d…`, root-only — it contains Wi-Fi credentials).
 
 Renaming leaves history under the old id and creates a fresh registry row; delete
 the orphaned `sensors` row for the old id so a retired name is not reported as a
