@@ -11,13 +11,21 @@ collector and a live dashboard. Built to grow to cheap ESP32 nodes.
 | g9 | 192.168.2.144 | secondary | Intel AX201 | 7.96 ads/min (31%) |
 | orin1 | 192.168.2.180 | tertiary | IMC/Realtek USB | 0.38 ads/min (2.7%) |
 | proxmox1 | 192.168.2.207 | not deployed | Intel AX211 | — |
-| *(esp32)* | — | planned | — | — |
+| ep1-20f218 | everything-presence-one-20f218.local | dedicated BLE node | ESP32 / ESPHome | raw feed, sampled reports — see EP1 guide |
 
 Capture figures are measured with all sensors live in a common window. Note
 that short test windows rank these nodes differently and **wrongly** — see
 `docs/ARCHITECTURE.md`.
 
 Collector and dashboard both run on **g9** (`:8093` ingest, `:8092` UI).
+
+An Everything Presence One is now integrated through a G9 ESPHome bridge.
+See [the tested EP1 firmware, deployment and recovery guide](docs/EP1-BLE.md).
+For reusable installation and one service instance per sensor, start with the
+[ESPHome bridge setup guide](esphome_bridge/README.md). It includes a generic
+systemd template, per-device configuration example, pinned dependencies and
+offline tests. The existing G9 integration is not replaced by the template.
+Raw ESPHome packet counts are not directly comparable to BlueZ update counts.
 
 ## Architecture in one paragraph
 
@@ -32,11 +40,13 @@ adding a node requires no migration and no change to the collector. See
 ```
 collector/collector.py          central ingest + storage (owns ble.db)
 sensor/ble-presence-sensor.py   portable scanner (Linux/BlueZ)
+esphome_bridge/bridge.py        ESPHome raw BLE feed -> collector
 dashboard/app.py, radar.py      read-only web UI (:8092)
 systemd/                        unit files for collector, sensor, dashboard
 docs/INGEST-PROTOCOL.md         wire format (ESP32-compatible)
 docs/ARCHITECTURE.md            design decisions + measured comparison
 docs/ESP32-SENSOR.md            ESP32 implementation guide (untested sketch)
+docs/EP1-BLE.md                 verified Everything Presence One path
 verify_distributed.py           end-to-end pipeline verification
 legacy/ble-presence-daemon.py   original monolithic daemon (superseded)
 ```

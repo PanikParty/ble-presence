@@ -1,0 +1,34 @@
+[Unit]
+Description=BLE ESPHome Bridge - %i
+After=network-online.target ble-collector.service
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/ble-presence/esphome_bridge
+EnvironmentFile=/etc/ble-presence/%i.env
+Environment=BLE_COLLECTOR_URL=http://127.0.0.1:8093/ingest
+Environment=BLE_MIN_INTERVAL=10
+ExecStart=/opt/ble-presence/esphome_bridge/.venv/bin/python \
+    /opt/ble-presence/esphome_bridge/bridge.py \
+    --host ${ESPHOME_HOST} \
+    --sensor-id ${BLE_SENSOR_ID} \
+    --collector ${BLE_COLLECTOR_URL} \
+    --min-interval ${BLE_MIN_INTERVAL} \
+    --live
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
