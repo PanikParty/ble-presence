@@ -119,6 +119,28 @@ the same device independently, with different clocks. The collector upserts on
 every batch: `first_seen` retained, `last_seen`/`max_rssi` advanced,
 `sighting_count` accumulated across all sensors.
 
+**The collector writes presence events.** `events` holds `appeared` /
+`disappeared` rows, and `presence_state` is the per-device state machine that
+makes them possible:
+
+- an **arrival** is observable at ingest: a batch that carries a device whose
+  previous `last_seen` is older than `BLE_AWAY_SECONDS` (default 300) — or that
+  was never seen before — is an arrival;
+- a **departure** is not observable at ingest (absence sends nothing), so a
+  sweeper thread (`BLE_SWEEP_SECONDS`, default 30) flips `presence_state.present`
+  to 0 and writes one `disappeared` row per absence;
+- only devices with `sighting_count >= BLE_EVENT_MIN_SIGHTINGS` (default 20) are
+  tracked. BLE rotates random MACs and unnamed one-off addresses arrive at ~12/min,
+  which would bury the panel in anonymous churn. The threshold is what makes
+  "Recent events" mean "a device with a history came or went". The state table is
+  seeded at startup for devices visible right now, and **not** for devices already
+  silent — nobody watched those leave, and seeding them would emit a flood.
+
+`GET /stats` exposes `events_total`, `newest_event_iso` and `devices_present_now`,
+so a collector that has stopped writing events is visible rather than silently
+growing a stale "Recent events" panel. Tune with `BLE_AWAY_SECONDS`,
+`BLE_SWEEP_SECONDS`, `BLE_EVENT_MIN_SIGHTINGS` in the collector's environment.
+
 **Heartbeats distinguish "quiet" from "dead".** A sensor with nothing to report
 still POSTs every 60 s. Without this the two states are indistinguishable —
 which is precisely the bug that let the old daemon report healthy while

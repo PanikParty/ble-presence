@@ -47,6 +47,19 @@ This unit was renamed to `ep1-office` on 2026-10-18 when it was permanently
 placed on top of the Framework Desktop; 564,719 historical observations remain
 attributed to `ep1-20f218`.
 
+Current EP1 identities (2026-10-18):
+
+| Sensor ID | Unit (Bluetooth MAC suffix) | Where |
+|---|---|---|
+| `ep1-office` | `20f218` | office, on the Framework Desktop |
+| `ep1-d7231c` | `d7231c` | house (unchanged) |
+| `ep1-2076e0` | `2076e0` | house (unchanged) |
+| `ep1-garage` | `d72434` | garage — renamed from `ep1-d72434` the same day |
+
+Renaming leaves history under the old id and creates a fresh registry row; delete
+the orphaned `sensors` row for the old id so a retired name is not reported as a
+node that stopped checking in.
+
 The second unit's original app0 and partition table matched the first unit's
 pre-conversion baseline byte-for-byte. Its own full flash was privately backed up
 and verified, then only its app0 was updated. After conversion and device/service

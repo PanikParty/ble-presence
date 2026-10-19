@@ -17,7 +17,9 @@ Listens on 0.0.0.0:8093 by default. Unauthenticated per LAN convention.
 
 import argparse
 import json
+import os
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +30,18 @@ DB_PATH = Path("/root/.ble-presence/ble.db")
 MAX_BATCH = 500            # hard reject above this; protocol says 100
 MAX_BODY = 4 * 1024 * 1024  # 4 MB request cap
 SKEW_WARN_SECONDS = 300
+
+# Presence transitions. A device is "here" while it has been seen within
+# AWAY_SECONDS; a sweeper turns the absence of sightings into a 'disappeared'
+# event, because absence cannot be observed at ingest time.
+AWAY_SECONDS = float(os.environ.get("BLE_AWAY_SECONDS", "300"))
+SWEEP_INTERVAL = float(os.environ.get("BLE_SWEEP_SECONDS", "30"))
+# Only devices with a real history produce events. BLE rotates random MACs, so
+# recording every address that shows up once floods "Recent events" with
+# anonymous churn (~12/min observed) and hides the devices that matter. A device
+# must have been seen this many times over its lifetime before its arrivals and
+# departures are recorded.
+MIN_EVENT_SIGHTINGS = int(os.environ.get("BLE_EVENT_MIN_SIGHTINGS", "20"))
 
 # ---------------------------------------------------------------------------
 #  Schema
@@ -99,6 +113,26 @@ def ensure_schema():
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_presence_addr ON presence_log(address);
             CREATE INDEX IF NOT EXISTS idx_presence_last_seen ON presence_log(last_seen);
+            -- The legacy daemon created `events`; the distributed collector now
+            -- writes it too, so it must exist on a fresh database or the first
+            -- arrival would raise "no such table".
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                address TEXT NOT NULL,
+                event_type TEXT NOT NULL,   -- 'appeared' | 'disappeared'
+                details TEXT DEFAULT '',
+                occurred_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_time ON events(occurred_at);
+            CREATE INDEX IF NOT EXISTS idx_events_addr ON events(address);
+            -- Per-device presence state, so absence (which cannot be seen at
+            -- ingest) becomes a 'disappeared' event exactly once.
+            CREATE TABLE IF NOT EXISTS presence_state (
+                address TEXT PRIMARY KEY,
+                present INTEGER NOT NULL DEFAULT 0,
+                since REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_presence_state_present ON presence_state(present);
         """)
 
         # 2. Add columns a pre-existing legacy table is missing. Historical rows
@@ -132,6 +166,18 @@ def ensure_schema():
         # 3. Indexes last, now that every referenced column exists.
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sightings_addr_time ON sightings(address, seen_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sightings_sensor_time ON sightings(sensor_id, seen_at)")
+
+        # 4. Seed presence state for devices that are visible RIGHT NOW, so their
+        #    departure is observable. Devices already silent are deliberately not
+        #    seeded: nobody watched them leave, and seeding them would emit a
+        #    flood of 'disappeared' events for absences that happened before this
+        #    feature existed.
+        conn.execute(
+            """INSERT OR IGNORE INTO presence_state (address, present, since)
+               SELECT address, 1, last_seen FROM presence_log
+               WHERE last_seen >= ? AND sighting_count >= ?""",
+            (time.time() - AWAY_SECONDS, MIN_EVENT_SIGHTINGS),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -222,6 +268,18 @@ def ingest(body: dict, remote_addr: str) -> tuple[int, dict]:
                     if name and not cur[3]:
                         cur[3] = name
                     cur[4] += 1
+            # Read the previous last_seen BEFORE merging this batch in — after the
+            # upsert every address reads as "just seen" and no arrival would fire.
+            addrs = list(seen_by_addr)
+            marks = ",".join("?" * len(addrs))
+            prev = {
+                r[0]: r[1]
+                for r in conn.execute(
+                    f"select address, last_seen from presence_log where address in ({marks})",
+                    addrs,
+                )
+            }
+
             conn.executemany(
                 """INSERT INTO presence_log
                    (address, device_name, first_seen, last_seen, max_rssi, sighting_count)
@@ -236,6 +294,36 @@ def ingest(body: dict, remote_addr: str) -> tuple[int, dict]:
                      sighting_count = presence_log.sighting_count + excluded.sighting_count""",
                 [(a, v[3][:128], v[0], v[1], v[2], v[4]) for a, v in seen_by_addr.items()],
             )
+
+            # Arrivals are observable here (a device that was away is back); the
+            # departures are not — those need the sweeper. Only devices with a
+            # real history are tracked, so rotating MACs never reach the panel.
+            candidates = [
+                addr for addr, _v in seen_by_addr.items()
+                if prev.get(addr) is None or (now - prev[addr]) > AWAY_SECONDS
+            ]
+            appeared = []
+            if candidates:
+                marks = ",".join("?" * len(candidates))
+                for r in conn.execute(
+                    f"""select address, sighting_count from presence_log
+                        where address in ({marks})""",
+                    candidates,
+                ):
+                    if (r[1] or 0) >= MIN_EVENT_SIGHTINGS:
+                        appeared.append((r[0], (seen_by_addr[r[0]][3] or "")[:128], now))
+            if appeared:
+                conn.executemany(
+                    """INSERT INTO events (address, event_type, details, occurred_at)
+                       VALUES (?,?,?,?)""",
+                    [(a, "appeared", d, t) for a, d, t in appeared],
+                )
+                conn.executemany(
+                    """INSERT INTO presence_state (address, present, since) VALUES (?,1,?)
+                       ON CONFLICT(address) DO UPDATE SET
+                         present = 1, since = excluded.since""",
+                    [(a, now) for a, _d, _t in appeared],
+                )
         health = body.get("health") or {}
         health_txt = json.dumps(health)[:2000] if isinstance(health, dict) else ""
         # Empty batches are liveness pings, not observations. Only a batch that
@@ -271,6 +359,54 @@ def ingest(body: dict, remote_addr: str) -> tuple[int, dict]:
     if skews:
         resp["clock_skew_warnings"] = skews
     return 200, resp
+
+
+def sweep_once(conn, away_seconds=None, now=None) -> list[tuple]:
+    """Emit 'disappeared' for devices that were present and have gone silent.
+
+    Absence cannot be observed at ingest time — nothing arrives to say a device
+    left — so presence is a state machine driven by a periodic sweep. Returns the
+    (address, last_seen) pairs that were retired, and flips their state so a
+    single absence produces exactly one event.
+    """
+    away = AWAY_SECONDS if away_seconds is None else away_seconds
+    now = time.time() if now is None else now
+    rows = conn.execute(
+        """SELECT p.address, p.device_name, p.last_seen
+           FROM presence_log p
+           JOIN presence_state s ON s.address = p.address
+           WHERE s.present = 1 AND p.last_seen < ?""",
+        (now - away,),
+    ).fetchall()
+    if not rows:
+        return []
+    conn.executemany(
+        """INSERT INTO events (address, event_type, details, occurred_at)
+           VALUES (?,?,?,?)""",
+        [(r[0], "disappeared", (r[1] or "")[:128], now) for r in rows],
+    )
+    conn.executemany(
+        "UPDATE presence_state SET present = 0, since = ? WHERE address = ?",
+        [(now, r[0]) for r in rows],
+    )
+    conn.commit()
+    return [(r[0], r[2]) for r in rows]
+
+
+def event_sweeper(stop_event):
+    """Background thread: turn long silences into departure events."""
+    while not stop_event.wait(SWEEP_INTERVAL):
+        conn = None
+        try:
+            conn = connect()
+            gone = sweep_once(conn)
+            if gone:
+                print(f"events: {len(gone)} device(s) disappeared", flush=True)
+        except Exception as exc:                      # never let the sweeper die
+            print(f"events: sweep failed: {type(exc).__name__}: {exc}", flush=True)
+        finally:
+            if conn is not None:
+                conn.close()
 
 
 def sensor_registry(stale_after=180, data_stale_after=900) -> list[dict]:
@@ -325,6 +461,13 @@ def db_stats() -> dict:
         total = conn.execute("SELECT COUNT(*) FROM sightings").fetchone()[0]
         devices = conn.execute("SELECT COUNT(DISTINCT address) FROM sightings").fetchone()[0]
         newest = conn.execute("SELECT MAX(seen_at) FROM sightings").fetchone()[0]
+        # Event pipeline health: a collector that has stopped writing events is
+        # invisible otherwise — "Recent events" just quietly grows stale.
+        events_total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        newest_event = conn.execute("SELECT MAX(occurred_at) FROM events").fetchone()[0]
+        present_now = conn.execute(
+            "SELECT COUNT(*) FROM presence_state WHERE present = 1"
+        ).fetchone()[0]
         bysensor = [
             {"sensor_id": r[0], "sightings": r[1], "devices": r[2], "last": r[3]}
             for r in conn.execute(
@@ -340,6 +483,13 @@ def db_stats() -> dict:
                 datetime.fromtimestamp(newest, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
                 if newest else None
             ),
+            "events_total": events_total,
+            "newest_event_at": newest_event,
+            "newest_event_iso": (
+                datetime.fromtimestamp(newest_event, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                if newest_event else None
+            ),
+            "devices_present_now": present_now,
             "by_sensor": bysensor,
         }
     finally:
@@ -440,10 +590,16 @@ def main():
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
+    stop_event = threading.Event()
+    threading.Thread(
+        target=event_sweeper, args=(stop_event,), daemon=True, name="event-sweeper"
+    ).start()
+    print(f"events: sweeper every {SWEEP_INTERVAL:.0f}s, away threshold {AWAY_SECONDS:.0f}s", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("shutting down", flush=True)
+        stop_event.set()
         srv.shutdown()
 
 
