@@ -32,7 +32,7 @@ CREATE TABLE sightings (
 );
 CREATE TABLE events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL,
-    event_type TEXT NOT NULL, occurred_at REAL NOT NULL, rssi INTEGER
+    event_type TEXT NOT NULL, details TEXT DEFAULT '', occurred_at REAL NOT NULL
 );
 CREATE TABLE presence_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL,
@@ -157,6 +157,69 @@ class DeviceDrilldown(unittest.TestCase):
             self.assertIn(f"id:'{col}'", html, f"missing sortable column: {col}")
         # the drill-in has to survive a re-sort, i.e. be emitted inside the row map
         self.assertIn("return head + detail;", html)
+
+
+class SensorCoverage(unittest.TestCase):
+    """Unique-device accounting: who hears something nobody else hears."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(dash.app)
+
+    def setUp(self):
+        dash._COVERAGE_CACHE.clear()   # these assertions must not read a cached window
+
+    def test_unique_counts_are_per_sensor_and_never_blended(self):
+        d = self.client.get("/api/sensor-coverage", params={"hours": 24}).json()
+        self.assertTrue(d["available"])
+        # alpha hears the shared tag and 11:22:..; beta hears only the shared tag
+        self.assertEqual(d["sensors"]["alpha"], {"devices": 2, "unique_devices": 1})
+        self.assertEqual(d["sensors"]["beta"], {"devices": 1, "unique_devices": 0})
+        self.assertEqual(d["devices_total"], 2)
+
+    def test_window_is_honoured_and_zero_means_all_time(self):
+        con = sqlite3.connect(str(_DB))
+        con.execute(
+            """insert into sightings (sensor_id,address,name,rssi,seen_at,received_at)
+               values ('gamma','DE:AD:00:00:00:01','',-70,?,?)""",
+            (time.time() - 7200, time.time() - 7200),
+        )
+        con.commit()
+        con.close()
+
+        recent = self.client.get("/api/sensor-coverage", params={"hours": 1}).json()
+        self.assertNotIn("gamma", recent["sensors"], "2h-old sighting leaked into a 1h window")
+
+        dash._COVERAGE_CACHE.clear()
+        alltime = self.client.get("/api/sensor-coverage", params={"hours": 0}).json()
+        self.assertEqual(alltime["window_hours"], 0)
+        self.assertEqual(alltime["sensors"]["gamma"]["unique_devices"], 1)
+
+    def test_every_windowed_endpoint_accepts_all_time(self):
+        # The All button used to send no hours at all, so each endpoint silently
+        # served its 24h default. hours=0 must be accepted and mean "everything".
+        for path in (
+            "/api/summary",
+            "/api/devices",
+            "/api/events",
+            "/api/timeline",
+            "/api/device?address=AA:BB:CC:DD:EE:FF",
+        ):
+            sep = "&" if "?" in path else "?"
+            r = self.client.get(f"{path}{sep}hours=0")
+            self.assertEqual(r.status_code, 200, f"{path} rejected hours=0: {r.text[:120]}")
+
+    def test_arrivals_counts_the_event_type_the_writer_actually_stores(self):
+        con = sqlite3.connect(str(_DB))
+        con.execute(
+            """insert into events (address, event_type, details, occurred_at)
+               values ('AA:BB:CC:DD:EE:FF','appeared','',?)""",
+            (time.time() - 60,),
+        )
+        con.commit()
+        con.close()
+        d = self.client.get("/api/summary", params={"hours": 24}).json()
+        self.assertGreaterEqual(d["arrivals"], 1, "arrivals ignored event_type='appeared'")
 
 
 class SensorVerdict(unittest.TestCase):
