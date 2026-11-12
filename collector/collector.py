@@ -166,6 +166,12 @@ def ensure_schema():
         # 3. Indexes last, now that every referenced column exists.
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sightings_addr_time ON sightings(address, seen_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sightings_sensor_time ON sightings(sensor_id, seen_at)")
+        # seen_at must be indexed ALONE: both indexes above LEAD on a low-cardinality
+        # column, so `WHERE seen_at >= ?` cannot seek them and falls back to a full
+        # walk. The dashboard's 60 s poll issues six of those, which cost 6.3 s per
+        # poll on a 28.7M-row table. This index takes count()/min()/max() to
+        # milliseconds. IF NOT EXISTS keeps it a no-op on a DB that already has it.
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sightings_seen ON sightings(seen_at)")
 
         # 4. Seed presence state for devices that are visible RIGHT NOW, so their
         #    departure is observable. Devices already silent are deliberately not
