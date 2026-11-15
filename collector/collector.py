@@ -172,6 +172,17 @@ def ensure_schema():
         # poll on a 28.7M-row table. This index takes count()/min()/max() to
         # milliseconds. IF NOT EXISTS keeps it a no-op on a DB that already has it.
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sightings_seen ON sightings(seen_at)")
+        # Covering variant for the dashboard's per-device window rollup
+        # (`group by address` with max/avg(rssi)). Without it the planner picks
+        # idx_sightings_addr_time to avoid a sort, then needs a table lookup per
+        # row for rssi. With all three columns in the index the window scan is
+        # index-only. /api/devices pins this with `INDEXED BY`, so the name here
+        # is load-bearing: rename it and the dashboard falls back to the slow
+        # plan (it degrades, it does not error).
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sightings_seen_addr_rssi "
+            "ON sightings(seen_at, address, rssi)"
+        )
 
         # 4. Seed presence state for devices that are visible RIGHT NOW, so their
         #    departure is observable. Devices already silent are deliberately not

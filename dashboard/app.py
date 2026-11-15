@@ -44,6 +44,43 @@ def db():
     return conn
 
 
+_DEVICES_HINT = None
+
+
+def devices_index_hint():
+    """`INDEXED BY` the covering index for the /api/devices window scan.
+
+    The planner prefers idx_sightings_addr_time for `GROUP BY address` because
+    it avoids a sort — but that index does not cover `rssi`, so every row needs
+    a table lookup. Forcing the covering (seen_at, address, rssi) index makes
+    the window scan index-only. Measured on a 29M-row copy: 23s cached-layout
+    plans vs 0.7-1.4s for the forced covering scan, which is also far less
+    sensitive to cache state and page layout.
+
+    Resolved once and cached, but resolved from sqlite_master rather than
+    assumed: if the index is absent the hint degrades to "" instead of raising
+    "no query solution" and 500-ing the endpoint. The collector's
+    ensure_schema() creates it at startup.
+    """
+    global _DEVICES_HINT
+    if _DEVICES_HINT is None:
+        try:
+            c = db()
+            try:
+                found = c.execute(
+                    "select 1 from sqlite_master where type='index' "
+                    "and name='idx_sightings_seen_addr_rssi'"
+                ).fetchone()
+            finally:
+                c.close()
+            _DEVICES_HINT = (
+                "indexed by idx_sightings_seen_addr_rssi" if found else ""
+            )
+        except Exception:
+            _DEVICES_HINT = ""
+    return _DEVICES_HINT
+
+
 def iso(ts):
     if ts is None:
         return None
@@ -306,8 +343,14 @@ def api_summary(hours: int = Query(24, ge=0, le=24 * 90)):
                 "since_iso": iso(since),
                 "sightings": q("select count(*) from sightings where seen_at >= ?", since),
                 "events": q("select count(*) from events where occurred_at >= ?", since),
+                # Forcing the covering index here is both faster warm (0.37s ->
+                # 0.26s) and, more importantly, SEQUENTIAL: the auto plan's
+                # ANY(address) skip-scan is random I/O and measured 24.7s on a
+                # cold cache, which is what a post-reboot first poll would hit.
                 "devices_seen": q(
-                    "select count(distinct address) from sightings where seen_at >= ?", since
+                    f"select count(distinct address) from sightings "
+                    f"{devices_index_hint()} where seen_at >= ?",
+                    since,
                 ),
                 "arrivals": q(
                     # The writer stores 'appeared' (see the last distributed events
@@ -319,7 +362,11 @@ def api_summary(hours: int = Query(24, ge=0, le=24 * 90)):
                     "select count(*) from events where occurred_at >= ? and event_type='disappeared'",
                     since,
                 ),
-                "devices_total": q("select count(distinct address) from sightings"),
+                # presence_log is the collector's one-row-per-address rollup, so it
+                # answers this without scanning sightings. On 29M rows the
+                # distinct-over-sightings form costs 0.25s warm / 19s cold for a
+                # 5-row difference (295,177 vs 295,182). Keep this the cheap one.
+                "devices_total": q("select count(*) from presence_log"),
                 "events_total": q("select count(*) from events"),
                 "first_sighting_iso": iso(q("select min(seen_at) from sightings")),
                 "last_sighting_iso": iso(q("select max(seen_at) from sightings")),
@@ -336,33 +383,48 @@ def api_devices(hours: int = Query(24, ge=0, le=24 * 90), limit: int = Query(200
     c = db()
     try:
         rows = c.execute(
-            """
+            f"""
             select s.address,
                    count(*)              as sightings,
                    min(s.seen_at)        as first_seen,
                    max(s.seen_at)        as last_seen,
                    max(s.rssi)           as best_rssi,
                    avg(s.rssi)           as avg_rssi
-            from sightings s
+            from sightings s {devices_index_hint()}
             where s.seen_at >= ?
             group by s.address
-            order by last_seen desc
+            order by last_seen desc, s.address asc
             limit ?
             """,
             (since, limit),
         ).fetchall()
 
+        # Names in ONE query, not one per row. The previous N+1 issued up to 200
+        # separate `order by seen_at desc limit 1` lookups; that measured 0.49s
+        # warm but 3.3-16s once the page cache was cold or the file fragmented,
+        # because each lookup is a backward index walk. presence_log already
+        # holds the collector's per-device name, is address-keyed, and agreed on
+        # 200/200 of the rendered names. (Batching the same thing over
+        # `sightings` via IN(...) GROUP BY is far worse: 101s.)
+        names = {}
+        if rows:
+            addrs = [r["address"] for r in rows]
+            marks = ",".join("?" * len(addrs))
+            names = {
+                r["address"]: r["device_name"]
+                for r in c.execute(
+                    f"select address, device_name from presence_log "
+                    f"where address in ({marks})",
+                    addrs,
+                )
+            }
+
         out = []
         for r in rows:
-            nm = c.execute(
-                "select name from sightings where address=? and name is not null "
-                "and name != '' order by seen_at desc limit 1",
-                (r["address"],),
-            ).fetchone()
             out.append(
                 {
                     "address": r["address"],
-                    "name": clean_name(r["address"], nm[0] if nm else None),
+                    "name": clean_name(r["address"], names.get(r["address"])),
                     "sightings": r["sightings"],
                     "first_seen_iso": iso(r["first_seen"]),
                     "last_seen_iso": iso(r["last_seen"]),
