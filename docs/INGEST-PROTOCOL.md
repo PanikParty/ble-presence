@@ -95,6 +95,40 @@ nearby"** from **"sensor is dead."** Without the heartbeat the two are
 indistinguishable — which is exactly the bug that made G9 report healthy while
 capturing nothing.
 
+## Motion / presence edges (EP1 mmWave + PIR)
+
+The same bridges also carry the EP1's motion sensors. This is a **second
+endpoint** with a different shape, because a motion edge is a transition, not a
+sighting:
+
+```
+POST http://<collector>:8093/motion
+Content-Type: application/json
+
+{ "sensor_id": "ep1-office", "sensor_kind": "esphome-motion",
+  "batch": [ { "entity": "mmwave", "state": 1, "observed_at": 1796574321.55 } ] }
+```
+
+- `entity` ∈ `mmwave` | `pir` | `occupancy` (anything else is a 400 — a typo must
+  not create a silent new series).
+- `state` is 0/1; `true`/`false` is accepted and normalised.
+- `observed_at` is the bridge's clock. Same clamp as sightings: absurd values are
+  replaced with the collector's clock rather than stored.
+- Response: `{ "ok": true, "accepted": N, "sensor_id": … }`. The bridge compares
+  `accepted` to what it sent and re-queues the batch otherwise.
+
+Storage: `motion_events` (append-only transitions, indexed on
+`(sensor_id, observed_at)` and `observed_at`) plus `motion_state` (current value
+per `(sensor_id, entity)` with `since` = the last real transition). A repeated
+unchanged value — what a bridge re-reports after a restart — updates
+`motion_state.updated_at` but **does not** move `since`, so "how long has this
+room been occupied" survives a restart.
+
+Volume: a busy room produces one edge per few seconds of activity, far below the
+sighting rate; there is no pruning. Queries that need durations must walk
+transitions (see `/api/motion` on the dashboard), because the store holds
+transitions, not per-second samples.
+
 ## Clock handling
 
 - Sensors POST their own `seen_at`. Clock skew between nodes is tolerated:

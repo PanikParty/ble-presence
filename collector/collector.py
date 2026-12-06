@@ -7,6 +7,7 @@ the database; sensors hold no durable state. Runs on g9.
 
 Endpoints:
   POST /ingest          accept a batch of sightings from a sensor
+  POST /motion          accept motion/presence edges from an ESPHome bridge
   GET  /health          collector liveness
   GET  /sensors         registry of known sensors + last-seen + counters
   GET  /stats           aggregate DB statistics
@@ -42,6 +43,13 @@ SWEEP_INTERVAL = float(os.environ.get("BLE_SWEEP_SECONDS", "30"))
 # must have been seen this many times over its lifetime before its arrivals and
 # departures are recorded.
 MIN_EVENT_SIGHTINGS = int(os.environ.get("BLE_EVENT_MIN_SIGHTINGS", "20"))
+
+# Motion/presence edges come from the EP1s' mmWave + PIR sensors via their
+# bridge. Stored as an append-only transition log plus a per-(room, entity)
+# current-state row, so both "what happened at 3am" and "who is here now" are
+# answerable without reading the whole log.
+MOTION_ENTITIES = {"mmwave", "pir", "occupancy"}
+MAX_MOTION_BATCH = 500
 
 # ---------------------------------------------------------------------------
 #  Schema
@@ -133,6 +141,28 @@ def ensure_schema():
                 since REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_presence_state_present ON presence_state(present);
+            -- Motion/presence history. Append-only transitions (one row per real
+            -- edge, not per poll) so a room's day can be replayed; motion_state
+            -- holds the current value per room+entity for "now" queries.
+            CREATE TABLE IF NOT EXISTS motion_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sensor_id TEXT NOT NULL,
+                entity TEXT NOT NULL,       -- 'mmwave' | 'pir' | 'occupancy'
+                state INTEGER NOT NULL,     -- 1 = active, 0 = clear
+                observed_at REAL NOT NULL,  -- bridge receive clock
+                received_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_motion_sensor_time
+                ON motion_events(sensor_id, observed_at);
+            CREATE INDEX IF NOT EXISTS idx_motion_time ON motion_events(observed_at);
+            CREATE TABLE IF NOT EXISTS motion_state (
+                sensor_id TEXT NOT NULL,
+                entity TEXT NOT NULL,
+                state INTEGER NOT NULL,
+                since REAL NOT NULL,        -- observed_at of the last transition
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (sensor_id, entity)
+            );
         """)
 
         # 2. Add columns a pre-existing legacy table is missing. Historical rows
@@ -378,6 +408,92 @@ def ingest(body: dict, remote_addr: str) -> tuple[int, dict]:
     return 200, resp
 
 
+def motion_ingest(body: dict, remote_addr: str) -> tuple[int, dict]:
+    """Validate + persist motion/presence edges from an ESPHome bridge.
+
+    A batch is a list of {entity, state, observed_at}. Transitions only — the
+    bridge dedupes, so a repeated value here means a restart re-reporting the
+    current state, which must NOT be written as a new edge (it is recorded as
+    the current state and left in history untouched).
+    """
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "error": "body must be an object"}
+
+    sensor_id = str(body.get("sensor_id") or "").strip().lower()
+    if not sensor_id:
+        return 400, {"ok": False, "error": "sensor_id required"}
+
+    batch = body.get("batch")
+    if batch is None or not isinstance(batch, list):
+        return 400, {"ok": False, "error": "batch must be a list"}
+    if len(batch) > MAX_MOTION_BATCH:
+        return 413, {"ok": False, "error": f"batch too large ({len(batch)} > {MAX_MOTION_BATCH})"}
+
+    now = time.time()
+    rows = []
+    latest = {}          # (entity) -> (state, observed_at), last value wins
+    for item in batch:
+        if not isinstance(item, dict):
+            continue
+        entity = str(item.get("entity") or "").strip().lower()
+        if entity not in MOTION_ENTITIES:
+            return 400, {"ok": False, "error": f"unknown entity {entity!r}"}
+        state = item.get("state")
+        if state is None:
+            continue
+        if isinstance(state, bool):
+            state = 1 if state else 0
+        try:
+            state = int(state)
+        except (TypeError, ValueError):
+            continue
+        if state not in (0, 1):
+            continue
+        try:
+            observed_at = float(item.get("observed_at") or now)
+        except (TypeError, ValueError):
+            observed_at = now
+        # Same clamp as sightings: a bridge with a bad clock must not poison the
+        # series. A year is the absurdity threshold, not a business rule.
+        if abs(observed_at - now) > 86400 * 365:
+            observed_at = now
+        rows.append((sensor_id, entity, state, observed_at, now))
+        latest[entity] = (state, observed_at)
+
+    conn = connect()
+    try:
+        if rows:
+            conn.executemany(
+                """INSERT INTO motion_events
+                   (sensor_id, entity, state, observed_at, received_at)
+                   VALUES (?,?,?,?,?)""",
+                rows,
+            )
+            # Keep `since` pinned to the last actual transition: an unchanged
+            # repeated value (bridge restart) must not reset how long a room has
+            # been occupied.
+            conn.executemany(
+                """INSERT INTO motion_state (sensor_id, entity, state, since, updated_at)
+                   VALUES (?,?,?,?,?)
+                   ON CONFLICT(sensor_id, entity) DO UPDATE SET
+                     since = CASE WHEN motion_state.state != excluded.state
+                                  THEN excluded.since ELSE motion_state.since END,
+                     state = excluded.state,
+                     updated_at = excluded.updated_at""",
+                [(sensor_id, e, s, t, now) for e, (s, t) in latest.items()],
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return 200, {
+        "ok": True,
+        "accepted": len(rows),
+        "sensor_id": sensor_id,
+        "server_time": now,
+    }
+
+
 def sweep_once(conn, away_seconds=None, now=None) -> list[tuple]:
     """Emit 'disappeared' for devices that were present and have gone silent.
 
@@ -472,11 +588,23 @@ def sensor_registry(stale_after=180, data_stale_after=900) -> list[dict]:
         conn.close()
 
 
-def db_stats() -> dict:
+def db_stats(heavy: bool = True) -> dict:
+    """Aggregate DB statistics.
+
+    `heavy=False` skips the two statements that scan the whole sightings table
+    (COUNT(*) and COUNT(DISTINCT address)). At 52M rows that is ~23 GB of reads
+    and minutes of cold-cache startup time — for a banner line. The startup path
+    uses the light mode; /stats keeps the exact numbers.
+    """
     conn = connect(write=False)
     try:
-        total = conn.execute("SELECT COUNT(*) FROM sightings").fetchone()[0]
-        devices = conn.execute("SELECT COUNT(DISTINCT address) FROM sightings").fetchone()[0]
+        if heavy:
+            total = conn.execute("SELECT COUNT(*) FROM sightings").fetchone()[0]
+            devices = conn.execute("SELECT COUNT(DISTINCT address) FROM sightings").fetchone()[0]
+        else:
+            # rowid is AUTOINCREMENT, so max(id) tracks the row count.
+            total = conn.execute("SELECT MAX(id) FROM sightings").fetchone()[0] or 0
+            devices = None
         newest = conn.execute("SELECT MAX(seen_at) FROM sightings").fetchone()[0]
         # Event pipeline health: a collector that has stopped writing events is
         # invisible otherwise — "Recent events" just quietly grows stale.
@@ -485,13 +613,17 @@ def db_stats() -> dict:
         present_now = conn.execute(
             "SELECT COUNT(*) FROM presence_state WHERE present = 1"
         ).fetchone()[0]
+        # Motion pipeline health: a bridge that stops writing edges is invisible
+        # otherwise — the room panel would just freeze on an old state.
+        motion_total = conn.execute("SELECT COUNT(*) FROM motion_events").fetchone()[0]
+        newest_motion = conn.execute("SELECT MAX(observed_at) FROM motion_events").fetchone()[0]
         bysensor = [
             {"sensor_id": r[0], "sightings": r[1], "devices": r[2], "last": r[3]}
             for r in conn.execute(
                 """SELECT sensor_id, COUNT(*), COUNT(DISTINCT address), MAX(seen_at)
                    FROM sightings GROUP BY sensor_id ORDER BY COUNT(*) DESC"""
             )
-        ]
+        ] if heavy else []
         return {
             "total_sightings": total,
             "unique_devices": devices,
@@ -507,6 +639,12 @@ def db_stats() -> dict:
                 if newest_event else None
             ),
             "devices_present_now": present_now,
+            "motion_events_total": motion_total,
+            "newest_motion_at": newest_motion,
+            "newest_motion_iso": (
+                datetime.fromtimestamp(newest_motion, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                if newest_motion else None
+            ),
             "by_sensor": bysensor,
         }
     finally:
@@ -564,15 +702,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path.rstrip("/") or "/"
-        if path != "/ingest":
+        if path not in ("/ingest", "/motion"):
             self._send(404, {"ok": False, "error": "not found"})
             return
+        # Motion batches are tiny (a handful of edges); 64 KB is generous.
+        cap = MAX_BODY if path == "/ingest" else 64 * 1024
         try:
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 self._send(400, {"ok": False, "error": "empty body"})
                 return
-            if length > MAX_BODY:
+            if length > cap:
                 self._send(413, {"ok": False, "error": "body too large"})
                 return
             raw = self.rfile.read(length)
@@ -582,7 +722,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"ok": False, "error": f"invalid JSON: {exc}"})
                 return
             remote = self.client_address[0]
-            status, payload = ingest(body, remote)
+            if path == "/motion":
+                status, payload = motion_ingest(body, remote)
+            else:
+                status, payload = ingest(body, remote)
             self._send(status, payload)
         except Exception as exc:
             self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -600,10 +743,13 @@ def main():
     DB_PATH = Path(args.db)
     ensure_schema()
 
-    stats = db_stats()
+    started = time.time()
+    stats = db_stats(heavy=False)
     print(f"BLE collector starting on {args.host}:{args.port}", flush=True)
     print(f"DB: {DB_PATH}", flush=True)
-    print(f"  {stats['total_sightings']} sightings, {stats['unique_devices']} devices", flush=True)
+    print(f"  {stats['total_sightings']} sightings"
+          f"{'' if stats['unique_devices'] is None else ', ' + format(stats['unique_devices'], ',') + ' devices'}"
+          f" (ready in {time.time() - started:.1f}s)", flush=True)
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True

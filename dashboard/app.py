@@ -653,6 +653,128 @@ def api_events(hours: int = Query(24, ge=0, le=24 * 90), limit: int = Query(300,
         c.close()
 
 
+@app.get("/api/motion")
+def api_motion(hours: int = Query(24, ge=0, le=24 * 90)):
+    """Per-room motion/presence history.
+
+    Two answers in one payload: the current state of every room (motion_state)
+    and what the selected window contained (edge counts + time occupied). The
+    occupied seconds are computed from real transitions including the one that
+    was already in effect at the window's start — otherwise a room occupied
+    before the window opens would read as empty.
+    """
+    now = time.time()
+    since = since_for(hours)
+    c = db()
+    try:
+        try:
+            state_rows = c.execute(
+                "select sensor_id, entity, state, since from motion_state"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            # Collector not restarted since the motion tables were added.
+            return JSONResponse({"available": False, "rooms": [],
+                                 "error": f"motion tables missing: {exc}"})
+        try:
+            rooms = [r[0] for r in c.execute(
+                "select sensor_id from sensors where sensor_id like 'ep1-%' order by 1")]
+        except sqlite3.OperationalError:
+            rooms = []
+        for r in state_rows:
+            if r["sensor_id"] not in rooms:
+                rooms.append(r["sensor_id"])
+        rooms = sorted(set(rooms))
+
+        edge_counts = {}
+        for r in c.execute(
+            """select sensor_id, entity, count(*) n, max(observed_at) last
+               from motion_events where observed_at >= ?
+               group by sensor_id, entity""", (since,)
+        ):
+            edge_counts[(r["sensor_id"], r["entity"])] = (r["n"], r["last"])
+
+        cur = {}
+        for r in state_rows:
+            cur.setdefault(r["sensor_id"], {})[r["entity"]] = r["state"]
+        # "Held" is the room-level signal, not an arbitrary pick among entities.
+        # Preference: occupancy, then mmWave, then PIR — except occupancy is only
+        # preferred while it has actually been observed changing. On these units
+        # the firmware's occupancy flag has never transitioned, and reporting a
+        # hold time off a constant would be a number with no meaning.
+        def _rank(entity, sid):
+            if entity == "occupancy":
+                return 0 if edge_counts.get((sid, "occupancy"), (0, None))[0] > 1 else 3
+            return {"mmwave": 1, "pir": 2}.get(entity, 4)
+
+        since_of = {}
+        for r in state_rows:
+            rank = _rank(r["entity"], r["sensor_id"])
+            prev = since_of.get(r["sensor_id"])
+            if prev is None or rank < prev[0]:
+                since_of[r["sensor_id"]] = (rank, r["since"])
+        since_of = {k: v[1] for k, v in since_of.items()}
+
+        # Time occupied (mmWave) inside the window, per room.
+        occupied = {}
+        for sid in rooms:
+            row = c.execute(
+                """select state from motion_events
+                   where sensor_id = ? and entity = 'mmwave' and observed_at < ?
+                   order by observed_at desc limit 1""", (sid, since)).fetchone()
+            state = int(row["state"]) if row else 0
+            cursor = since
+            total = 0.0
+            for tr in c.execute(
+                """select state, observed_at from motion_events
+                   where sensor_id = ? and entity = 'mmwave' and observed_at >= ?
+                   order by observed_at""", (sid, since)
+            ):
+                t = min(float(tr["observed_at"]), now)
+                if state == 1 and t > cursor:
+                    total += t - cursor
+                cursor = t
+                state = int(tr["state"])
+            if state == 1 and now > cursor:
+                total += now - cursor
+            occupied[sid] = round(total, 1)
+    finally:
+        c.close()
+
+    window = max(1.0, now - since)
+    out = []
+    for sid in rooms:
+        s = cur.get(sid, {})
+        mm_edges, mm_last = edge_counts.get((sid, "mmwave"), (0, None))
+        pir_edges, pir_last = edge_counts.get((sid, "pir"), (0, None))
+        occ_edges, _occ_last = edge_counts.get((sid, "occupancy"), (0, None))
+        last = max([t for t in (mm_last, pir_last) if t], default=None)
+        occ = occupied.get(sid, 0.0)
+        out.append({
+            "sensor_id": sid,
+            "room": sid[4:] if sid.startswith("ep1-") else sid,
+            "mmwave": s.get("mmwave"),
+            "pir": s.get("pir"),
+            "occupancy": s.get("occupancy"),
+            "since_ts": since_of.get(sid),
+            "since_iso": iso(since_of.get(sid)),
+            "since_seconds": round(now - since_of[sid], 1) if since_of.get(sid) else None,
+            "mmwave_edges": mm_edges,
+            "pir_edges": pir_edges,
+            "occupancy_edges": occ_edges,
+            "last_event_ts": last,
+            "last_event_iso": iso(last),
+            "occupied_seconds": occ,
+            "occupied_pct": round(100.0 * occ / window, 1),
+        })
+    out.sort(key=lambda r: (r["mmwave"] is not True, -(r["occupied_seconds"] or 0)))
+    return JSONResponse({
+        "available": True,
+        "window_hours": hours,
+        "window_seconds": window,
+        "rooms": out,
+    })
+
+
 @app.get("/api/timeline")
 def api_timeline(hours: int = Query(24, ge=0, le=24 * 90), buckets: int = Query(48, ge=6, le=200)):
     """Sightings per bucket, plus buckets with NO data reported as null so the
@@ -750,6 +872,12 @@ PAGE = r"""<!DOCTYPE html>
   .pill.arr{background:#12351f;color:var(--ok);border:1px solid #1f6f37}
   .pill.dep{background:#3a1d1d;color:var(--bad);border:1px solid #7d2c26}
   .pill.other{background:#252c38;color:var(--dim);border:1px solid var(--line)}
+  .pill.on{background:#12351f;color:var(--ok);border:1px solid #1f6f37}
+  .pill.off{background:#1b2027;color:#5d6875;border:1px solid var(--line)}
+  .pill.quiet{background:#241f14;color:var(--warn);border:1px solid #5c4a1f}
+  .occbar{display:inline-block;width:100%;min-width:90px;height:7px;border-radius:4px;
+          background:#1b2027;overflow:hidden;vertical-align:middle}
+  .occbar i{display:block;height:100%;background:var(--accent);border-radius:4px}
   .sig{display:inline-flex;gap:2px;align-items:flex-end;height:12px;vertical-align:middle}
   .sig i{width:3px;background:var(--accent);border-radius:1px;opacity:.28}
   .sig i.on{opacity:1}
@@ -814,6 +942,15 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="card">
+    <h2>Rooms — motion &amp; presence <span id="motioncount" style="text-transform:none;letter-spacing:0"></span></h2>
+    <div id="motionwrap"><div class="empty">Loading…</div></div>
+    <div class="note">mmWave is presence radar (holds a person sitting still); PIR is fast
+      motion. Occupied is the share of the selected window the room's radar reported
+      presence — tuned per sensor by its off-latency, so treat it as room occupancy,
+      not a count of visits.</div>
+  </div>
+
+  <div class="card">
     <h2>Sightings over time</h2>
     <svg id="chart" viewBox="0 0 1000 190" preserveAspectRatio="none"></svg>
     <div class="gapnote" id="gapnote"></div>
@@ -836,6 +973,7 @@ PAGE = r"""<!DOCTYPE html>
     <a href="/api/summary">/api/summary</a> ·
     <a href="/api/devices">/api/devices</a> ·
     <a href="/api/events">/api/events</a> ·
+    <a href="/api/motion">/api/motion</a> ·
     <a href="/api/timeline">/api/timeline</a> ·
     <a href="/radar">radar</a>
   </div>
@@ -1188,6 +1326,61 @@ function renderDeviceDetail(d){
   </div>`;
 }
 
+function renderMotion(data){
+  const wrap = $('#motionwrap');
+  if (!data || !data.available){
+    wrap.innerHTML = `<div class="empty">Motion history unavailable${
+      data && data.error ? ' — ' + esc(data.error) : ''}.</div>`;
+    $('#motioncount').textContent = '';
+    return;
+  }
+  const rooms = data.rooms || [];
+  const live = rooms.filter(r => r.mmwave === 1).length;
+  $('#motioncount').textContent = rooms.length
+    ? `· ${rooms.length} rooms · ${live} occupied now` : '';
+  if (!rooms.length){
+    wrap.innerHTML = '<div class="empty">No motion events recorded yet.</div>';
+    return;
+  }
+  const pill = (v, edges) => {
+    if (v == null) return '<span class="pill off" title="no data from this sensor">—</span>';
+    // One row == the snapshot taken when the bridge subscribed. With no further
+    // transitions in the window the value is a constant, not a working signal —
+    // say so instead of painting it green.
+    if (edges != null && edges <= 1)
+      return `<span class="pill quiet" title="Reported once, when the bridge subscribed; no transitions since. Treat as unverified rather than as live state.">no change</span>`;
+    return v === 1 ? '<span class="pill on">active</span>' : '<span class="pill off">clear</span>';
+  };
+  const hold = s => s == null ? '—'
+    : (s < 90 ? Math.round(s) + 's' : s < 5400 ? (s/60).toFixed(0) + 'm' : (s/3600).toFixed(1) + 'h');
+  // If PIR has never fired anywhere, say it once under the table rather than
+  // letting four "no change" pills read as four broken rooms.
+  const pirDead = rooms.length > 0 && rooms.every(r => (r.pir_edges ?? 0) <= 1);
+  const occDead = rooms.length > 0 && rooms.every(r => (r.occupancy_edges ?? 0) <= 1);
+  const dead = [pirDead && 'PIR', occDead && 'occupancy'].filter(Boolean);
+  wrap.innerHTML = `<table><thead><tr>
+    <th>Room</th>
+    <th title="24 GHz presence radar: detects a person who is not moving">mmWave</th>
+    <th title="Passive infra-red: fast movement only">PIR</th>
+    <th title="Combined/latched occupancy reported by the sensor firmware">Occupancy</th>
+    <th title="How long the room's occupancy signal has held its current value">Held</th>
+    <th title="Time the radar reported presence inside the selected window">Occupied</th>
+    <th title="mmWave transitions recorded in the selected window">mmWave edges</th>
+    <th>Last edge</th></tr></thead><tbody>`
+    + rooms.map(r => `<tr>
+      <td><span class="nm">${esc(r.room)}</span></td>
+      <td>${pill(r.mmwave, r.mmwave_edges)}</td>
+      <td>${pill(r.pir, r.pir_edges)}</td>
+      <td>${pill(r.occupancy, r.occupancy_edges)}</td>
+      <td>${hold(r.since_seconds)}</td>
+      <td><span class="occbar" title="${r.occupied_pct}% of window"><i style="width:${Math.min(100, r.occupied_pct)}%"></i></span>
+          <span style="color:#8b98a5;font-size:12px">${r.occupied_pct}%</span></td>
+      <td>${(r.mmwave_edges ?? 0).toLocaleString()}</td>
+      <td>${r.last_event_iso ? esc(r.last_event_iso) : '<span style="color:#8b98a5">—</span>'}</td>
+    </tr>`).join('') + '</tbody></table>'
+    + (dead.length ? `<div class="gapnote">⚠ ${esc(dead.join(' and '))} reported only a single state in this window on every unit, so nothing here shows them changing. Before calling them dead, check whether mmWave is simply re-triggering the latch (occupancy) or whether no fast motion occurred (PIR).</div>` : '');
+}
+
 function renderEvents(rows){
   if (!rows.length){
     $('#evwrap').innerHTML = '<div class="empty">No events in this window.</div>';
@@ -1212,7 +1405,7 @@ async function load(){
   // Always send the window: 0 means all time, and the endpoints honour it.
   const q = `?hours=${hours}`;
   try{
-    const [h, sn, cov, s, d, e, t] = await Promise.all([
+    const [h, sn, cov, s, d, e, t, mo] = await Promise.all([
       get('/api/health'),
       get('/api/sensors'),
       get('/api/sensor-coverage' + q).catch(() => ({sensors: {}})),
@@ -1220,10 +1413,12 @@ async function load(){
       get('/api/devices' + q),
       get('/api/events' + q),
       get('/api/timeline' + q),
+      get('/api/motion' + q).catch(err => ({available: false, error: err.message, rooms: []})),
     ]);
     renderHealth(h);
     renderSensors(sn, cov);
     renderStats(s);
+    renderMotion(mo);
     drawChart(t);
     renderDevices(d);
     if (selectedAddr) loadDeviceDetail();   // keep an open drill-in live
