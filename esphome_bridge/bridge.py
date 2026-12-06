@@ -13,6 +13,14 @@ FLUSH_COUNT = 25
 FLUSH_SEC = 5
 HB_SEC = 60
 
+# Motion/presence entities the EP1 firmware exposes. Matched on object_id, not on
+# the numeric key: keys are assigned by the firmware build and differ per unit.
+# Binary only — illuminance changes constantly and would swamp the table.
+MOTION_ENTITIES = ('mmwave', 'pir', 'occupancy')
+MOTION_QUEUE_MAX = 500
+MOTION_FLUSH_MAX = 100
+
+
 def fmt_mac(addr_int):
     b = addr_int.to_bytes(6, 'big')
     return ':'.join(f'{x:02X}' for x in b)
@@ -69,6 +77,18 @@ class Bridge:
         self._subs = []
         self._next_http = 0.0
         self._ever_connected = False
+        # Motion/presence: its own queue and clock so a motion POST failure can
+        # never block (or be blocked by) the BLE flush path.
+        self.motion_q = collections.deque(maxlen=MOTION_QUEUE_MAX)
+        self.motion_keys = {}
+        self.motion_last = {}
+        self.motion_sent = 0
+        self.motion_dropped = 0
+        self.motion_failures = 0
+        self.motion_last_ok = None
+        self._motion_backoff = 2
+        self._next_motion = 0.0
+
 
     def _on_adv(self, response):
         now = time.time()
@@ -111,6 +131,102 @@ class Bridge:
     def _on_scanner(self, response):
         self.scanner_running = (response.state.name == 'RUNNING')
 
+    # -- motion / presence ---------------------------------------------------
+    def _motion_url(self):
+        explicit = getattr(self.args, 'motion_url', '')
+        if explicit:
+            return explicit
+        base = self.args.collector
+        if base.endswith('/ingest'):
+            return base[:-len('/ingest')] + '/motion'
+        return base.rstrip('/') + '/motion'
+
+    def _on_state(self, state):
+        """Record an edge for a motion entity. Fires on every state message, so
+        dedupe here: ESPHome re-sends current values, and only real transitions
+        are history."""
+        entity = self.motion_keys.get(getattr(state, 'key', None))
+        if not entity or getattr(state, 'missing_state', False):
+            return
+        value = getattr(state, 'state', None)
+        if not isinstance(value, bool):
+            return
+        num = 1 if value else 0
+        if self.motion_last.get(entity) == num:
+            return
+        before = len(self.motion_q)
+        self.motion_q.append({
+            'entity': entity,
+            'state': num,
+            'observed_at': time.time(),
+        })
+        self.motion_last[entity] = num
+        if len(self.motion_q) == self.motion_q.maxlen and len(self.motion_q) == before:
+            self.motion_dropped += 1
+
+    async def _wire_motion(self, client):
+        """Discover the motion entities by object_id and subscribe to states.
+        Returns the number of entities found (0 means the firmware omits them)."""
+        entities, _services = await client.list_entities_services()
+        self.motion_keys = {
+            e.key: e.object_id
+            for e in entities
+            if getattr(e, 'object_id', '') in MOTION_ENTITIES
+        }
+        if not self.motion_keys:
+            log.warning('%s exposes no motion entities (looked for %s)',
+                        self.args.host, ', '.join(MOTION_ENTITIES))
+            return 0
+        handle = client.subscribe_states(self._on_state)
+        if callable(handle):
+            self._subs.append(handle)
+        log.info('motion entities on %s: %s',
+                 self.args.host, ', '.join(sorted(self.motion_keys.values())))
+        return len(self.motion_keys)
+
+    async def _flush_motion(self):
+        if not self.motion_q:
+            return False
+        snap = list(self.motion_q)[:MOTION_FLUSH_MAX]
+        payload = json.dumps({
+            'sensor_id': self.args.sensor_id,
+            'sensor_kind': 'esphome-motion',
+            'batch': snap,
+        }).encode()
+
+        def do_post():
+            req = urllib.request.Request(self._motion_url(), data=payload,
+                headers={'Content-Type': 'application/json'}, method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read())
+            except Exception as e:
+                return 0, {'error': str(e)}
+
+        if self.dryrun:
+            code, body = 200, {'ok': True, 'accepted': len(snap)}
+        else:
+            code, body = await asyncio.to_thread(do_post)
+        ok = (code == 200 and isinstance(body, dict) and body.get('ok') is True
+              and body.get('accepted') == len(snap))
+        if ok:
+            keep = [r for r in list(self.motion_q)[len(snap):]]
+            self.motion_q.clear()
+            self.motion_q.extend(keep)
+            if not self.dryrun:
+                self.motion_sent += len(snap)
+            self.motion_last_ok = time.time()
+            self._motion_backoff = 2
+            self._next_motion = 0.0
+            log.info('motion flushed %d, queued=%d', len(snap), len(self.motion_q))
+            return True
+        log.warning('motion flush failed: %s', (code, body))
+        self.motion_failures += 1
+        self._next_motion = time.monotonic() + self._motion_backoff
+        self._motion_backoff = min(self._motion_backoff * 2, 30)
+        return False
+
+
     def _health(self):
         now = time.time()
         connected = bool(self.client and self.client.is_connected)
@@ -125,7 +241,19 @@ class Bridge:
             'seconds_since_last_sighting': round(now - self.last_adv_at, 1) if self.last_adv_at else None,
             'raw': self.raw, 'queued': len(self.queue),
             'sent': self.sent, 'dropped': self.dropped, 'reconnects': self.reconnects,
+            # Motion is reported separately: it is a second stream over the same
+            # connection and its health must not be read as BLE capture health.
+            'motion': {
+                'entities': sorted(self.motion_keys.values()),
+                'last': dict(self.motion_last),
+                'sent': self.motion_sent,
+                'queued': len(self.motion_q),
+                'dropped': self.motion_dropped,
+                'failures': self.motion_failures,
+                'seconds_since_ok': round(now - self.motion_last_ok, 1) if self.motion_last_ok else None,
+            },
         }
+
 
     async def _post(self, batch):
         if self.dryrun:
@@ -196,6 +324,13 @@ class Bridge:
         h1 = c.subscribe_bluetooth_le_raw_advertisements(self._on_adv)
         h2 = c.subscribe_bluetooth_scanner_state(self._on_scanner)
         self._subs = [h for h in (h1, h2) if callable(h)]
+        # A firmware without the motion entities must not stop BLE capture: the
+        # subscription is an add-on, so a failure here is logged, not raised.
+        try:
+            await asyncio.wait_for(self._wire_motion(c), timeout=8)
+        except Exception as e:
+            log.warning('motion wiring unavailable on %s: %s', self.args.host, e)
+
         if self._ever_connected:
             self.reconnects += 1
         self._ever_connected = True
@@ -237,6 +372,11 @@ class Bridge:
                 if len(self.queue) >= FLUSH_COUNT or (now_mono - last_flush_time) >= FLUSH_SEC:
                     await self._flush()
                     last_flush_time = now_mono
+            # Motion edges are rare (one per transition) so flush promptly: a
+            # room's history should not lag its reality by more than a second.
+            if self.motion_q and now_mono >= self._next_motion:
+                if len(self.motion_q) >= 1:
+                    await self._flush_motion()
             remaining_duration = max(0.0, deadline - time.time()) if deadline else 9999
             sleep_time = min(0.5, remaining_duration)
             try:
@@ -262,6 +402,9 @@ def main():
     p.add_argument('--host', default='192.168.2.121')
     p.add_argument('--sensor-id', default='ep1-20f218')
     p.add_argument('--collector', default='http://127.0.0.1:8093/ingest')
+    p.add_argument('--motion-url', default='',
+                   help='motion endpoint; derived from --collector (/motion) when empty')
+
     p.add_argument('--duration', type=float, default=0)
     p.add_argument('--min-interval', type=float, default=10)
     p.add_argument('--live', action='store_true', default=False)

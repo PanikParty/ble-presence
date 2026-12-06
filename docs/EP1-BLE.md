@@ -127,6 +127,44 @@ The bridge reports at most one actual observation per BLE address per 10 seconds
 
 These are bounded tests, not a claim of days-long stability or complete packet capture.
 
+## Motion and presence (same bridge, second stream)
+
+These units are Everything Presence Ones: besides the Bluetooth proxy they expose
+`mmWave` (24 GHz presence radar), `PIR` (fast motion) and `Occupancy` (the
+firmware's latched combination), plus illuminance/temp/humidity and the tuning
+numbers (`mmWave on/off latency`, `occupancy off latency`, `mmWave sensitivity`,
+`mmWave distance`).
+
+The bridge discovers those three binary entities **by `object_id`**, not by the
+numeric key — keys are assigned per firmware build and differ between units — and
+subscribes to their states on the same connection it uses for BLE. Each real
+transition is POSTed to `/motion` (own queue, own backoff) so a motion outage can
+never block BLE capture, and vice versa.
+
+Practical consequences:
+
+- **mmWave ≠ motion.** The radar holds a person sitting still; PIR only fires on
+  movement. Room occupancy is the radar's answer.
+- **`occupancy` is latched by firmware**: 596 s off-latency on most units, 361 s
+  on the garage unit. A room reads "occupied" minutes after you leave, and a room
+  that is re-triggered continuously never clears at all. Observed over ~3.5 h:
+  laundry cleared 9 times (occasional visits), garage/shed/office/living-room
+  never cleared (their radar keeps re-arming the timer). Do not read a constant
+  `occupancy=1` as a stuck sensor without first checking whether mmWave is
+  re-triggering — that is the common explanation.
+- **PIR does fire, but far less than mmWave** (garage 9 raises vs 475 radar edges
+  over the same window). It is a fast-motion trigger on top of a radar that
+  already holds still people, so it adds little for room occupancy and is not
+  worth relying on for anything finer.
+- **Latency floor** is `mmWave off latency` (15 s), so this is room-occupancy
+  grade, not a lighting trigger.
+- 24 GHz radar trips on fans, curtains, pets and can penetrate some partitions.
+  Different units are set at sensitivity 7 vs 9, so per-room validation still
+  matters before anything acts on these values.
+
+Adding a new unit needs no code change: the entity names are identical across
+these firmware builds, so the bridge picks them up on first connect.
+
 ## One BLE consumer per EP1
 
 Operate this tested firmware with the installed G9 bridge as its **sole BLE advertisement consumer**. In the lab, starting a second raw-BLE client for an isolated receiver test interrupted the main bridge's feed while the native API stayed connected and scanner status still said RUNNING. The exact firmware/API cause is not established. Restarting only the EP1 bridge restored continuous capture; a subsequent window added 77 observations and all 35 recent EP1 addresses appeared in the radar API.
