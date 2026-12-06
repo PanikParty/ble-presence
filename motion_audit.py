@@ -151,12 +151,37 @@ def main():
         rooms = [s for s in rooms if room_label(s).lower() in want]
 
     span = end - start
-    print("=" * 92)
+    # A quiet room sends NO events at all — that is the design. So "no motion"
+    # only means something if the bridge was demonstrably alive ACROSS the window:
+    # BLE sightings keep flowing over the same connection even when the radar and
+    # PIR see nothing. last_data_at alone is not enough — it is a single latest
+    # stamp, so an old window passes any "is it fresh now" test. Count sightings
+    # inside the window instead; without this a dead bridge reports a perfect night.
+    LIVE_SLACK = 900.0
+    live_counts = {
+        sid: cur.execute(
+            """select count(*) from sightings
+               where sensor_id=? and seen_at >= ? and seen_at <= ?""",
+            (sid, start - LIVE_SLACK, end + LIVE_SLACK),
+        ).fetchone()[0]
+        for sid in rooms
+    }
+    # Motion capture is newer than BLE capture. An audit of a window that predates
+    # the first motion event for that room proves nothing either — the sensor was
+    # alive but nobody was writing down what it saw.
+    motion_since = {
+        sid: cur.execute(
+            "select min(observed_at) from motion_events where sensor_id=?", (sid,)
+        ).fetchone()[0]
+        for sid in rooms
+    }
+
+    print("=" * 100)
     print(f" MOTION AUDIT  {datetime.fromtimestamp(start):%Y-%m-%d %H:%M} → "
           f"{datetime.fromtimestamp(end):%H:%M}  ({dur(span)})")
-    print("=" * 92)
-    print(f" {'room':<13}{'occ%':>6} {'occupied':>10} {'longest':>9} {'eps':>5}  "
-          f"{'mmWave':>7}{'PIR':>5}{'occ':>5}  episodes")
+    print("=" * 100)
+    print(f" {'room':<13}{'occ%':>6} {'occupied':>10} {'longest':>9} {'eps':>5} "
+          f"{'ble':>7}  {'mmWave':>7}{'PIR':>5}{'occ':>5}  episodes")
 
     failures = []
     for sid in rooms:
@@ -165,6 +190,14 @@ def main():
         occupied = sum(b - a for a, b in ivs)
         eps = merge_episodes(ivs, args.merge) if args.merge > 0 else ivs
         longest = max((b - a for a, b in eps), default=0)
+        live = live_counts.get(sid, 0) > 0
+        instrumented = motion_since.get(sid) is not None and end >= motion_since[sid]
+        if not live:
+            ble_cell = "NO DATA"
+        elif not instrumented:
+            ble_cell = "NOT YET"
+        else:
+            ble_cell = "ok"
         counts = {}
         for ent in ENTITIES:
             counts[ent] = cur.execute(
@@ -179,22 +212,39 @@ def main():
                 shown += f", +{len(eps) - 4} more"
         else:
             shown = "none"
-        print(f" {label:<13}{pct:>6.1f} {dur(occupied):>10} {dur(longest):>9} {len(eps):>5}  "
-              f"{counts['mmwave']:>7}{counts['pir']:>5}{counts['occupancy']:>5}  {shown}")
+        print(f" {label:<13}{pct:>6.1f} {dur(occupied):>10} {dur(longest):>9} {len(eps):>5} "
+              f"{ble_cell:>7}  {counts['mmwave']:>7}{counts['pir']:>5}{counts['occupancy']:>5}  {shown}")
+        if not live:
+            failures.append(("NO DATA", label, occupied, eps, longest))
+            continue
+        if not instrumented:
+            failures.append(("NOT YET", label, occupied, eps, longest))
+            continue
         if label.lower() in quiet and ivs:
-            failures.append((label, occupied, eps, longest))
+            failures.append(("MOTION", label, occupied, eps, longest))
         if args.max_interval and any(b - a > args.max_interval for a, b in eps):
-            failures.append((label, max(b - a for a, b in eps), eps, longest))
+            failures.append(("LONG", label, occupied, eps, longest))
 
     conn.close()
 
     print()
     if quiet:
+        noise = [f for f in failures if f[0] == "MOTION"]
+        dead = [f for f in failures if f[0] in ("NO DATA", "NOT YET")]
+        long = [f for f in failures if f[0] == "LONG"]
         if failures:
-            print("RESULT: FAIL — presence reported in a room expected to be quiet")
-            for label, occupied, eps, longest in failures:
-                print(f"  {label}: {dur(occupied)} occupied, longest episode {dur(longest)}, "
-                      f"{len(eps)} episode(s), first at {hms(eps[0][0]) if eps else '—'}")
+            print("RESULT: FAIL")
+            for kind, label, occupied, eps, longest in dead:
+                msg = ("no observations for the window — no motion proves nothing, "
+                       "the bridge was not delivering" if kind == "NO DATA"
+                       else "motion capture did not exist yet when this window ran")
+                print(f"  {kind:<8} {label}: {msg}")
+            for kind, label, occupied, eps, longest in noise:
+                print(f"  MOTION   {label}: {dur(occupied)} occupied, longest episode "
+                      f"{dur(longest)}, {len(eps)} episode(s), "
+                      f"first at {hms(eps[0][0]) if eps else '—'}")
+            for kind, label, occupied, eps, longest in long:
+                print(f"  TOO LONG {label}: episode of {dur(longest)} exceeds the limit")
             print()
             print("Before calling it a false trigger, check the room: 24 GHz radar")
             print("answers to fans, curtains, HVAC and pets, and a persistently")
